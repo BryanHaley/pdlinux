@@ -9,6 +9,7 @@
 
 #include "commpage.h"
 #include "mach_kernel.h"
+#include "machc.h"
 #include "semaphores.h"
 
 // the message layouts, from xnu's mach/message.h and the MIG wire format
@@ -33,6 +34,7 @@ static const struct ndr_record ndr = { 0, 0, 0, 0, 1, 0, 0, 0 };
 // request and reply IDs: a reply carries the request's ID plus 100
 #define HOST_INFO_ID 200
 #define TASK_GET_SPECIAL_PORT_ID 3409
+#define TASK_SET_SPECIAL_PORT_ID 3410
 #define SEMAPHORE_CREATE_ID 3418
 #define HOST_GET_CLOCK_SERVICE_ID 206
 #define CLOCK_GET_TIME_ID 1000
@@ -205,9 +207,24 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->nsec = (int32_t)ts.tv_nsec;
 		return MACH_MSG_SUCCESS;
 	}
-	case TASK_GET_SPECIAL_PORT_ID:
-		// no bootstrap or other special port yet: as for a program started with no launchd
-		return reply_simple(buf, &copy, KERN_FAILURE);
+	case TASK_GET_SPECIAL_PORT_ID: { // task_get_special_port(task, which): a send right from the broker, or null
+		const int32_t *body = (const int32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
+		uint32_t name = 0;
+		if (machc_get_special((uint32_t)body[0], &name) != 0)
+			name = 0;
+		if (trace)
+			fprintf(stderr, "pdlinux:   task_get_special_port %d -> %x\n", body[0], name);
+		return reply_port_right(buf, &copy, name);
+	}
+	case TASK_SET_SPECIAL_PORT_ID: { // task_set_special_port(task, which, port): the port arrives as a descriptor
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
+		uint32_t name = *(const uint32_t *)(b + 4);
+		int32_t which = *(const int32_t *)(b + 4 + 12 + sizeof(struct ndr_record));
+		int kr = machc_set_special((uint32_t)which, name);
+		if (trace)
+			fprintf(stderr, "pdlinux:   task_set_special_port %d %x -> %d\n", which, name, kr);
+		return reply_simple(buf, &copy, kr);
+	}
 	default:
 		fprintf(stderr, "pdlinux: Mach message %d to port %x not answered yet\n", copy.id, remote);
 		return reply_simple(buf, &copy, MIG_BAD_ID);

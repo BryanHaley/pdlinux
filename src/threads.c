@@ -380,3 +380,11 @@ int darwin_workq_park(uint64_t *regs)
 	memcpy(regs, &e, sizeof(e));
 	return 1;
 }
+
+// a forked child: no workqueue threads came along, parked or pending
+void darwin_workq_after_fork(void)
+{
+	pthread_mutex_init(&wq_lock, NULL);
+	pthread_cond_init(&wq_cond, NULL);
+	npending = nparked = 0;
+}

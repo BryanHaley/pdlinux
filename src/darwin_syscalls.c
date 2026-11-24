@@ -25,8 +25,10 @@
 #include "mach_kernel.h"
 #include "semaphores.h"
 #include "signals.h"
+#include "sockets.h"
 #include "sysinfo.h"
 #include "kevent.h"
+#include "machc.h"
 #include "threads.h"
 
 #ifndef PR_SET_SYSCALL_USER_DISPATCH
@@ -164,14 +166,367 @@ static long stack_arg(ucontext_t *uc, int i)
 	return *(long *)(uc->uc_mcontext.gregs[REG_RSP] + 8 + 8 * i);
 }
 
+// Darwin's struct kevent (32 bytes) and kevent64_s (48) carried as kevent_qos_s and back
+static void kevent_in(const void *src, int wide, struct kevent_qos_s *out)
+{
+	const uint8_t *e = src;
+
+	memset(out, 0, sizeof(*out));
+	memcpy(&out->ident, e, 8);
+	memcpy(&out->filter, e + 8, 2);
+	memcpy(&out->flags, e + 10, 2);
+	memcpy(&out->fflags, e + 12, 4);
+	memcpy(&out->data, e + 16, 8);
+	memcpy(&out->udata, e + 24, 8);
+	if (wide)
+		memcpy(out->ext, e + 32, 16);
+}
+
+static void kevent_out(const struct kevent_qos_s *in, int wide, void *dst)
+{
+	uint8_t *e = dst;
+
+	memcpy(e, &in->ident, 8);
+	memcpy(e + 8, &in->filter, 2);
+	memcpy(e + 10, &in->flags, 2);
+	memcpy(e + 12, &in->fflags, 4);
+	memcpy(e + 16, &in->data, 8);
+	memcpy(e + 24, &in->udata, 8);
+	if (wide)
+		memcpy(e + 32, in->ext, 16);
+}
+
+// kevent and kevent64 on a kqueue() descriptor: the changes and events converted, a timespec timeout or none
+static long kevent_compat(long *a, int wide, const struct timespec *ts)
+{
+	static __thread struct kevent_qos_s ch[64], ev[64];
+	int nch = (int)a[2] > 64 ? 64 : (int)a[2], nev = (int)a[4] > 64 ? 64 : (int)a[4];
+	size_t size = wide ? 48 : 32;
+
+	for (int i = 0; i < nch; i++)
+		kevent_in((const uint8_t *)a[1] + i * size, wide, &ch[i]);
+	int64_t timeout = ts ? (int64_t)ts->tv_sec * 1000000000ll + ts->tv_nsec : -1;
+	long n = darwin_kevent_fd((int)a[0], ch, nch, a[3] ? ev : NULL, nev, timeout);
+	for (long i = 0; i < n; i++)
+		kevent_out(&ev[i], wide, (uint8_t *)a[3] + i * size);
+	return n;
+}
+
+// pids cross between Linux and Darwin through the broker's table: Darwin pids stay under 100000 as launchd
+// requires, and the --pid1 process is 1
+static long pid_out(long pid)
+{
+	return machc_pid_to_darwin(pid);
+}
+
+// a pid argument: 0, -1 and negative process groups keep their meaning, the numbers are translated
+static long pid_in(long pid)
+{
+	if (pid == 0 || pid == -1)
+		return pid;
+	if (pid < -1) {
+		long l = machc_pid_to_linux(-pid);
+		return l > 0 ? -l : pid;
+	}
+	long l = machc_pid_to_linux(pid);
+	return l > 0 ? l : 0x7fffffff; // an unknown pid: ESRCH from the kernel
+}
+
+
+// select: kqueue descriptors are readable when their kqueue has events, which the host cannot see, so a select
+// that watches one runs in short slices, checking the kqueues between them
+static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, const struct timespec *timeout)
+{
+	uint64_t r0[16] = { 0 }, w0[16] = { 0 }, e0[16] = { 0 };
+	int words = (nfds + 63) / 64, kqs = 0;
+
+	if (nfds < 0 || nfds > 1024)
+		return -EINVAL;
+	if (rd)
+		memcpy(r0, rd, (size_t)words * 8);
+	if (wr)
+		memcpy(w0, wr, (size_t)words * 8);
+	if (ex)
+		memcpy(e0, ex, (size_t)words * 8);
+	for (int fd = 0; fd < nfds; fd++)
+		if ((r0[fd / 64] >> (fd % 64) & 1) && darwin_kqueue_ready(fd) >= 0)
+			kqs = 1;
+	if (!kqs)
+		return raw(SYS_pselect6, nfds, (long)rd, (long)wr, (long)ex, (long)timeout, 0);
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (;;) {
+		int n = 0;
+		uint64_t rk[16] = { 0 };
+		for (int fd = 0; fd < nfds; fd++)
+			if ((r0[fd / 64] >> (fd % 64) & 1) && darwin_kqueue_ready(fd) == 1) {
+				rk[fd / 64] |= 1ull << (fd % 64);
+				n++;
+			}
+		// the real descriptors, without the kqueues, for one slice or not at all when a kqueue is ready
+		uint64_t rr[16], ww[16], ee[16];
+		memcpy(rr, r0, sizeof(rr));
+		memcpy(ww, w0, sizeof(ww));
+		memcpy(ee, e0, sizeof(ee));
+		for (int fd = 0; fd < nfds; fd++)
+			if (darwin_kqueue_ready(fd) >= 0)
+				rr[fd / 64] &= ~(1ull << (fd % 64));
+		struct timespec slice = { 0, n ? 0 : 10000000 };
+		long m = raw(SYS_pselect6, nfds, (long)rr, (long)ww, (long)ee, (long)&slice, 0);
+		if (m < 0 && m != -EINTR)
+			return m;
+		if (m > 0 || n > 0) {
+			for (int i = 0; i < words; i++)
+				rr[i] |= rk[i];
+			if (rd)
+				memcpy(rd, rr, (size_t)words * 8);
+			if (wr)
+				memcpy(wr, ww, (size_t)words * 8);
+			if (ex)
+				memcpy(ex, ee, (size_t)words * 8);
+			return (m > 0 ? m : 0) + n;
+		}
+		if (m == -EINTR)
+			return m;
+		if (timeout) {
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			int64_t spent = (now.tv_sec - start.tv_sec) * 1000000000ll + (now.tv_nsec - start.tv_nsec);
+			if (spent >= timeout->tv_sec * 1000000000ll + timeout->tv_nsec) {
+				if (rd)
+					memset(rd, 0, (size_t)words * 8);
+				if (wr)
+					memset(wr, 0, (size_t)words * 8);
+				if (ex)
+					memset(ex, 0, (size_t)words * 8);
+				return 0;
+			}
+		}
+	}
+}
+
+// rootless (--root-user, PDLINUX_ROOTLESS): the host user and group are Darwin's root and wheel, as a user
+// namespace would map them. Nothing gains privilege, programs see the identity a system process has
+int rootless(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("PDLINUX_ROOTLESS") != NULL;
+	return on;
+}
+
+long uid_out(long uid)
+{
+	return rootless() && uid == (long)getuid() ? 0 : uid;
+}
+
+long gid_out(long gid)
+{
+	return rootless() && gid == (long)getgid() ? 0 : gid;
+}
+
+// a fork as the kernel would make it: Linux clears syscall user dispatch in the child, so it is switched back on
+// there before any Darwin code runs, and the child becomes a Mach task of its own
+static long darwin_fork(void)
+{
+	// glibc's fork, so its own fork handlers reset malloc and stdio locks another thread may hold
+	machc_before_fork();
+	long pid = fork();
+
+	if (pid < 0)
+		return -errno;
+	if (pid == 0) {
+		machc_after_fork();
+		darwin_kevent_after_fork();
+		darwin_workq_after_fork();
+		if (raw(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (long)pdlinux_allowed_start,
+		        (long)(pdlinux_allowed_end - pdlinux_allowed_start), (long)&dispatch_selector, 0) != 0)
+			raw(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+	}
+	return pid;
+}
+
+static long darwin_execve(const char *path, char **argv, char **envp);
+static const char *rooted(const char *path, char *buf, size_t size);
+
+// posix_spawn's attributes and actions, in xnu's layouts (bsd/sys/spawn_internal.h): the args descriptor is
+// size/pointer pairs, the attributes start with the flags, the signal default and mask sets and the process group
+#define PS_SETPGROUP 0x0002
+#define PS_SETSIGDEF 0x0004
+#define PS_SETSIGMASK 0x0008
+#define PS_SETEXEC 0x0040
+#define PS_SETSID 0x0400
+#define PS_CLOEXEC_DEFAULT 0x4000
+#define PSFA_SIZE 1040 // type, fd, then the open arguments with a PATH_MAX path
+
+static void spawn_apply(const uint8_t *attr, const uint8_t *fa, size_t fa_size)
+{
+	char buf[2048];
+	int keep[1024] = { 0 };
+
+	if (attr) {
+		short flags = *(const short *)attr;
+		uint32_t sigdef = *(const uint32_t *)(attr + 4), sigmask = *(const uint32_t *)(attr + 8);
+		int pgroup = *(const int *)(attr + 12);
+		if (flags & PS_SETSID)
+			raw(SYS_setsid, 0, 0, 0, 0, 0, 0);
+		if (flags & PS_SETPGROUP)
+			raw(SYS_setpgid, 0, pgroup ? pid_in(pgroup) : 0, 0, 0, 0, 0);
+		if (flags & PS_SETSIGDEF)
+			for (int sig = 1; sig < 32; sig++)
+				if (sigdef & (1u << (sig - 1))) {
+					// SIG_DFL through the emulation, so the program's view and the host agree
+					struct { uint64_t handler, tramp; uint32_t mask; int32_t flags; } dfl = { 0, 0, 0, 0 };
+					darwin_sigaction(sig, &dfl, NULL);
+				}
+		if (flags & PS_SETSIGMASK)
+			darwin_sigprocmask(3, &sigmask, NULL);
+	}
+	if (fa && fa_size >= 8) {
+		int count = *(const int *)(fa + 4);
+		for (int i = 0; i < count && 8 + (size_t)(i + 1) * PSFA_SIZE <= fa_size; i++) {
+			const uint8_t *act = fa + 8 + (size_t)i * PSFA_SIZE;
+			int type = *(const int *)act, fd = *(const int *)(act + 4);
+			switch (type) {
+			case 0: { // open: flags, mode, path
+				int oflag = *(const int *)(act + 8);
+				uint16_t mode = *(const uint16_t *)(act + 12);
+				const char *path = (const char *)(act + 14);
+				int nfd = (int)raw(SYS_openat, AT_FDCWD, (long)rooted(path, buf, sizeof(buf)), linux_open_flags(oflag), mode, 0, 0);
+				if (nfd >= 0 && nfd != fd) {
+					raw(SYS_dup3, nfd, fd, 0, 0, 0, 0);
+					raw(SYS_close, nfd, 0, 0, 0, 0, 0);
+				}
+				if (fd >= 0 && fd < 1024)
+					keep[fd] = 1;
+				break;
+			}
+			case 1: raw(SYS_close, fd, 0, 0, 0, 0, 0); break;
+			case 2: { // dup2: the new descriptor
+				int nfd = *(const int *)(act + 8);
+				raw(SYS_dup3, fd, nfd, 0, 0, 0, 0);
+				if (nfd >= 0 && nfd < 1024)
+					keep[nfd] = 1;
+				break;
+			}
+			case 3: // inherit: keep across exec
+				raw(SYS_fcntl, fd, F_SETFD, 0, 0, 0, 0);
+				if (fd >= 0 && fd < 1024)
+					keep[fd] = 1;
+				break;
+			case 5: raw(SYS_chdir, (long)rooted((const char *)(act + 8), buf, sizeof(buf)), 0, 0, 0, 0, 0); break;
+			case 6: raw(SYS_fchdir, fd, 0, 0, 0, 0, 0); break;
+			}
+		}
+	}
+	if (attr && (*(const short *)attr & PS_CLOEXEC_DEFAULT))
+		for (int fd = 3; fd < 1024; fd++)
+			if (!keep[fd])
+				raw(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC, 0, 0, 0);
+}
+
+// port actions: the special ports to give the new process (bootstrap among them). Each action is the port type,
+// a mask, the port name, behavior, flavor and which; PSPA_SPECIAL (0) is the kind handled here
+static void spawn_ports(const uint8_t *pa, size_t pa_size, int self)
+{
+	if (!pa || pa_size < 8)
+		return;
+	int count = *(const int *)(pa + 4);
+	for (int i = 0; i < count && 8 + (size_t)(i + 1) * 24 <= pa_size; i++) {
+		const uint8_t *act = pa + 8 + (size_t)i * 24;
+		if (*(const int *)act != 0)
+			continue;
+		uint32_t name = *(const uint32_t *)(act + 8);
+		int which = *(const int *)(act + 20);
+		if (self)
+			machc_set_special((uint32_t)which, name);
+		else
+			machc_set_child_special((uint32_t)which, name);
+	}
+}
+
+static long darwin_posix_spawn(int *pidp, const char *path, const void *desc, char **argv, char **envp)
+{
+	const uint64_t *d = desc;
+	const uint8_t *attr = d && d[0] ? (const uint8_t *)d[1] : NULL;
+	const uint8_t *fa = d && d[2] ? (const uint8_t *)d[3] : NULL;
+	const uint8_t *pa = d && d[4] ? (const uint8_t *)d[5] : NULL;
+	size_t fa_size = d ? d[2] : 0, pa_size = d ? d[4] : 0;
+	short flags = attr ? *(const short *)attr : 0;
+
+	if (flags & PS_SETEXEC) {
+		spawn_ports(pa, pa_size, 1);
+		spawn_apply(attr, fa, fa_size);
+		return darwin_execve(path, argv, envp);
+	}
+	spawn_ports(pa, pa_size, 0);
+	long pid = darwin_fork();
+	if (pid < 0)
+		return pid;
+	if (pid == 0) {
+		spawn_apply(attr, fa, fa_size);
+		darwin_execve(path, argv, envp);
+		raw(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+	}
+	if (pidp)
+		*pidp = (int)pid_out(pid);
+	return 0;
+}
+
 static long dirfd(long fd)
 {
 	return (int)fd == -2 ? AT_FDCWD : (int)fd;
 }
 
+// where /var and /private live: the PureDarwin root is read-only, a program's run-time state needs to be written
+static char state_dir[1024];
+
+static const char *state(void)
+{
+	if (!state_dir[0]) {
+		const char *s = getenv("PDLINUX_STATE"), *rt = getenv("XDG_RUNTIME_DIR");
+		if (s)
+			snprintf(state_dir, sizeof(state_dir), "%s", s);
+		else
+			snprintf(state_dir, sizeof(state_dir), "%s/pdlinux-state", rt ? rt : "/tmp");
+	}
+	return state_dir;
+}
+
+// makes every directory above a path, as a program creating files under /var expects them there
+static void make_parents(char *path)
+{
+	for (char *p = path + 1; *p; p++)
+		if (*p == '/') {
+			*p = 0;
+			mkdir(path, 0755);
+			*p = '/';
+		}
+}
+
 static const char *rooted(const char *path, char *buf, size_t size)
 {
-	if (pd_root == NULL || path == NULL || path[0] != '/')
+	if (path == NULL || path[0] != '/')
+		return path;
+	// /var, /private and /Library/Preferences go to the state directory, filled on first use from the root
+	if (!strncmp(path, "/var/", 5) || !strcmp(path, "/var") || !strncmp(path, "/private/", 9) ||
+	    !strncmp(path, "/Library/Preferences", 20)) {
+		const char *p = !strncmp(path, "/private/", 9) ? path + 8 : path;
+		snprintf(buf, size, "%s%s", state(), p);
+		make_parents(buf);
+		return buf;
+	}
+	// the console is a file in the state directory: the host's console is root's, a Darwin system process writes to it
+	if (!strcmp(path, "/dev/console")) {
+		snprintf(buf, size, "%s/dev/console", state());
+		make_parents(buf);
+		int fd = open(buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+		if (fd >= 0)
+			close(fd);
+		return buf;
+	}
+	if (pd_root == NULL)
 		return path;
 	snprintf(buf, size, "%s%s", pd_root, path);
 	return faccessat(AT_FDCWD, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 ? buf : path;
@@ -192,13 +547,18 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 		return -errno;
 	while (argv && argv[argc])
 		argc++;
-	char **nargv = calloc((size_t)argc + 5, sizeof(char *));
+	// the task's Mach names survive the exec: the new image rejoins its broker task
+	char task[16];
+	snprintf(task, sizeof(task), "%u", machc_task());
+	char **nargv = calloc((size_t)argc + 7, sizeof(char *));
 	nargv[0] = self;
-	nargv[1] = "--argv0";
-	nargv[2] = argc > 0 ? argv[0] : (char *)path;
-	nargv[3] = (char *)target;
+	nargv[1] = "--task";
+	nargv[2] = task;
+	nargv[3] = "--argv0";
+	nargv[4] = argc > 0 ? argv[0] : (char *)path;
+	nargv[5] = (char *)target;
 	for (int k = 1; k < argc; k++)
-		nargv[3 + k] = argv[k];
+		nargv[5 + k] = argv[k];
 	long r = raw(SYS_execve, (long)self, (long)nargv, (long)envp, 0, 0, 0);
 	free(nargv);
 	return r;
@@ -230,8 +590,8 @@ static long stat_into(int dirfd, const char *path, int flags, struct darwin_stat
 	out->st_mode = sx.stx_mode;
 	out->st_nlink = sx.stx_nlink;
 	out->st_ino = sx.stx_ino;
-	out->st_uid = sx.stx_uid;
-	out->st_gid = sx.stx_gid;
+	out->st_uid = (uint32_t)uid_out(sx.stx_uid);
+	out->st_gid = (uint32_t)gid_out(sx.stx_gid);
 	out->st_rdev = (int32_t)((sx.stx_rdev_major << 24) | (sx.stx_rdev_minor & 0xffffff));
 	out->atime_sec = sx.stx_atime.tv_sec, out->atime_nsec = sx.stx_atime.tv_nsec;
 	out->mtime_sec = sx.stx_mtime.tv_sec, out->mtime_nsec = sx.stx_mtime.tv_nsec;
@@ -307,11 +667,17 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_openat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)),
 		           linux_open_flags(a[2]), a[3], 0, 0);
 	case 6: case 399: return raw(SYS_close, a[0], 0, 0, 0, 0, 0);
-	case 20: return raw(SYS_getpid, 0, 0, 0, 0, 0, 0);
-	case 24: return getuid();
-	case 25: return geteuid();
-	case 43: return getegid();
-	case 47: return getgid();
+	case 20: return pid_out(raw(SYS_getpid, 0, 0, 0, 0, 0, 0));
+	case 24: return uid_out(getuid());
+	case 25: return uid_out(geteuid());
+	case 43: return gid_out(getegid());
+	case 47: return gid_out(getgid());
+	// setuid, setgid, seteuid, setegid: under rootless, becoming root is what the process already is
+	case 23: case 181: case 182: case 183:
+		if (rootless() && a[0] == 0)
+			return 0;
+		return raw(number == 23 ? SYS_setuid : number == 181 ? SYS_setgid : number == 182 ? SYS_setresgid : SYS_setresuid,
+		           number >= 182 ? -1 : a[0], a[0], -1, 0, 0, 0);
 	case 33: return raw(SYS_faccessat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
 	case 466: return raw(SYS_faccessat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), a[2], 0, 0, 0);
 	case 58: return raw(SYS_readlink, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], 0, 0, 0);
@@ -374,9 +740,19 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 305: return psynch_cvwait(a[0], a[3], a[4], stack_arg(uc, 0), (int32_t)stack_arg(uc, 1));
 	case 312: return 0; // psynch_cvclrprepost: nothing is preposted here
 	// kevent_qos(kq, changes, nchanges, events, nevents, data_out, data_available, flags): the workqueue kqueue (-1)
+	case 362: return darwin_kqueue();
+	case 363: return kevent_compat(a, 0, (const struct timespec *)a[5]); // kevent(kq, changes, n, events, n, timeout)
+	// kevent64(kq, changes, n, events, n, flags, timeout): KEVENT_FLAG_IMMEDIATE (1) is a zero timeout
+	case 369: {
+		struct timespec zero = { 0, 0 };
+		return kevent_compat(a, 1, (a[5] & 1) ? &zero : (const struct timespec *)stack_arg(uc, 0));
+	}
 	case 374:
-		if ((int)a[0] != -1)
-			return -ENOTSUP;
+		if ((int)a[0] != -1) {
+			unsigned flags = (unsigned)stack_arg(uc, 1);
+			return darwin_kevent_fd((int)a[0], (const struct kevent_qos_s *)a[1], (int)a[2], (struct kevent_qos_s *)a[3],
+			                        (int)a[4], (flags & 1) ? 0 : -1);
+		}
 		return darwin_kevent_changes((const struct kevent_qos_s *)a[1], (int)a[2], (struct kevent_qos_s *)a[3],
 		                             (int)a[4], (unsigned)stack_arg(uc, 1));
 	case 360: return darwin_bsdthread_create(a[0], a[1], a[2], a[3], a[4]);
@@ -420,15 +796,13 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return -ETIMEDOUT;
 	}
 	case 2: case 66: { // fork and vfork: rdx says which side, 0 in the parent and 1 in the child
-		long pid = raw(SYS_fork, 0, 0, 0, 0, 0, 0);
-		// Linux clears syscall user dispatch in the child, it is switched back on before any Darwin code runs there
-		if (pid == 0 && raw(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (long)pdlinux_allowed_start,
-		                    (long)(pdlinux_allowed_end - pdlinux_allowed_start), (long)&dispatch_selector, 0) != 0)
-			raw(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+		long pid = darwin_fork();
 		if (pid >= 0)
 			uc->uc_mcontext.gregs[REG_RDX] = pid == 0;
-		return pid == 0 ? getppid() : pid;
+		return pid == 0 ? pid_out(getppid()) : pid_out(pid);
 	}
+	case 244: // posix_spawn(&pid, path, args desc, argv, envp)
+		return darwin_posix_spawn((int *)a[0], (const char *)a[1], (const void *)a[2], (char **)a[3], (char **)a[4]);
 	case 42: { // pipe: the two ends come back in rax and rdx
 		int fds[2];
 		long r = raw(SYS_pipe2, (long)fds, 0, 0, 0, 0, 0);
@@ -437,9 +811,9 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		uc->uc_mcontext.gregs[REG_RDX] = fds[1];
 		return fds[0];
 	}
-	case 39: return getppid();
+	case 39: return pid_out(getppid());
 	case 37: // kill(pid, sig, posix): signal numbers 1 to 15 match Linux, the rest are mapped where they exist
-		return raw(SYS_kill, a[0], darwin_signal_to_linux((int)a[1]), 0, 0, 0, 0);
+		return raw(SYS_kill, pid_in(a[0]), darwin_signal_to_linux((int)a[1]), 0, 0, 0, 0);
 	case 117: // getrusage(who, usage): Darwin's struct rusage has the Linux layout
 		return raw(SYS_getrusage, a[0], a[1], 0, 0, 0, 0);
 	case 49: { // getlogin(buf, size)
@@ -454,11 +828,57 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 7: case 400: { // wait4(pid, status, options, rusage): Darwin's status word and WNOHANG/WUNTRACED match Linux
 		long r;
 		do
-			r = raw(SYS_wait4, a[0], a[1], a[2] & 3, a[3], 0, 0);
+			r = raw(SYS_wait4, pid_in(a[0]), a[1], a[2] & 3, a[3], 0, 0);
 		while (r == -EINTR && number == 400);
-		return r;
+		return r > 0 ? pid_out(r) : r;
 	}
 	case 59: return darwin_execve((const char *)a[0], (char **)a[1], (char **)a[2]);
+	case 10: return raw(SYS_unlink, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 128: { // rename(from, to)
+		char buf2[2048];
+		return raw(SYS_rename, (long)rooted((const char *)a[0], buf, sizeof(buf)), (long)rooted((const char *)a[1], buf2, sizeof(buf2)), 0, 0, 0, 0);
+	}
+	// select(nfds, read, write, except, timeout): fd_set bits line up; Darwin's timeval is a long and an int
+	case 93: case 407: {
+		struct timespec ts, *tp = NULL;
+		if (a[4]) {
+			ts.tv_sec = *(int64_t *)a[4];
+			ts.tv_nsec = (long)*(int32_t *)(a[4] + 8) * 1000;
+			tp = &ts;
+		}
+		return darwin_select((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], tp);
+	}
+	case 428: return 0; // audit_session_self: no audit sessions, a null port as with auditing off
+	case 357: case 358: // getaudit_addr, setaudit_addr: auditing is off
+		if (number == 357 && a[0])
+			memset((void *)a[0], 0, (size_t)a[1]);
+		return 0;
+	case 97: return darwin_socket((int)a[0], (int)a[1], (int)a[2]);
+	case 135: return darwin_socketpair((int)a[0], (int)a[1], (int)a[2], (int *)a[3]);
+	case 104: return darwin_bind_connect(0, (int)a[0], (const void *)a[1], (uint32_t)a[2], rooted);
+	case 98: case 409: return darwin_bind_connect(1, (int)a[0], (const void *)a[1], (uint32_t)a[2], rooted);
+	case 106: return raw(SYS_listen, a[0], a[1], 0, 0, 0, 0);
+	case 30: case 404: return darwin_accept((int)a[0], (void *)a[1], (uint32_t *)a[2]);
+	case 31: return darwin_name(1, (int)a[0], (void *)a[1], (uint32_t *)a[2]);
+	case 32: return darwin_name(0, (int)a[0], (void *)a[1], (uint32_t *)a[2]);
+	case 105: return darwin_sockopt(1, (int)a[0], (int)a[1], (int)a[2], (void *)a[3], (uint32_t *)(uintptr_t)a[4]);
+	case 118: return darwin_sockopt(0, (int)a[0], (int)a[1], (int)a[2], (void *)a[3], (uint32_t *)a[4]);
+	case 27: case 401: return darwin_recvmsg((int)a[0], (void *)a[1], (int)a[2]);
+	case 28: case 402: return darwin_sendmsg((int)a[0], (const void *)a[1], (int)a[2], rooted);
+	case 29: case 403: return darwin_recvfrom((int)a[0], (void *)a[1], a[2], (int)a[3], (void *)a[4], (uint32_t *)a[5]);
+	case 133: case 413: return darwin_sendto((int)a[0], (const void *)a[1], a[2], (int)a[3], (const void *)a[4], (uint32_t)a[5], rooted);
+	case 134: return raw(SYS_shutdown, a[0], a[1], 0, 0, 0, 0);
+	case 12: return raw(SYS_chdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 13: return raw(SYS_fchdir, a[0], 0, 0, 0, 0, 0);
+	case 137: return raw(SYS_rmdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 147: return raw(SYS_setsid, 0, 0, 0, 0, 0, 0);
+	case 36: sync(); return 0;
+	case 50: return 0; // setlogin: the login name is the user's here
+	case 322: return 0; // iopolicysys: I/O priorities are a hint
+	// readv and writev: Darwin's iovec matches
+	case 120: case 411: return raw(SYS_readv, a[0], a[1], a[2], 0, 0, 0);
+	case 121: case 412: return raw(SYS_writev, a[0], a[1], a[2], 0, 0, 0);
+	case 167: return -EPERM; // mount: the host's file systems are mounted already
 	case 199: return raw(SYS_lseek, a[0], a[1], a[2], 0, 0, 0);
 	case 60: return raw(SYS_umask, a[0], 0, 0, 0, 0, 0);
 	case 475: // mkdirat(fd, path, mode)
@@ -491,7 +911,12 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 344: return darwin_getdirentries64((int)a[0], (char *)a[1], a[2], (int64_t *)a[3]);
 	case 345: return darwin_statfs64(rooted((const char *)a[0], buf, sizeof(buf)), -1, (void *)a[1]);
 	case 346: return darwin_statfs64(NULL, (int)a[0], (void *)a[1]);
-	case 336: case 220: case 427: case 550:
+	// proc_info(call, pid, flavor, arg, buffer, size): PIDINFO (2) with SHORTBSDINFO (13) for now
+	case 336:
+		if (a[0] == 2 && a[2] == 13)
+			return darwin_proc_shortinfo(pid_in(a[1]), pid_out, (void *)a[4], (size_t)a[5]);
+		return -ENOTSUP;
+	case 220: case 427: case 550:
 		// sysctl, sysctlbyname, proc_info, getattrlist, fsgetpath, map_with_linking_np: not here yet
 		return -ENOTSUP;
 	default:
@@ -508,15 +933,66 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 
 static uint32_t next_port_name = 0x1003;
 
-static long mach_call(long number, long *a)
+static long mach_call(long number, long *a, ucontext_t *uc)
 {
 	switch (number) {
 	case 28: return 0x103; // task_self_trap
 	case 27: return thread_port; // thread_self_trap
 	case 29: return 0x303; // host_self_trap
-	case 26: case 50: case 91: // mach_reply_port, thread_get_special_reply_port, mk_timer_create
+	case 26: case 50: { // mach_reply_port, thread_get_special_reply_port: a receive right from the broker
+		uint32_t name = 0;
+		return machc_alloc(0, &name) == 0 ? name : 0;
+	}
+	case 46: { // pid_for_task(task, &pid): our own task, or a task port received from another process
+		int pid = 0;
+		if ((uint32_t)a[0] == 0x103) {
+			*(int *)a[1] = (int)pid_out(raw(SYS_getpid, 0, 0, 0, 0, 0, 0));
+			return KERN_SUCCESS;
+		}
+		int r = machc_pid_for_task((uint32_t)a[0], &pid);
+		if (r == 0)
+			*(int *)a[1] = pid;
+		return r;
+	}
+	case 91: return machc_timer_create(); // mk_timer_create
+	case 92: return machc_timer_destroy((uint32_t)a[0]); // mk_timer_destroy(name)
+	case 93: return machc_timer_arm((uint32_t)a[0], (uint64_t)a[1], NULL, 0); // mk_timer_arm(name, expire time)
+	case 94: return machc_timer_arm((uint32_t)a[0], 0, (uint64_t *)a[1], 1); // mk_timer_cancel(name, &armed time)
+	case 16: { // mach_port_allocate(task, right, &name): receive rights live in the broker; sets and dead names are local
+		uint32_t *name = (uint32_t *)a[2];
+		if (a[1] == 1)
+			return machc_alloc(0, name);
+		if (a[1] == 3)
+			return machc_alloc_set(name);
 		next_port_name += 0x100;
-		return next_port_name;
+		*name = next_port_name;
+		return KERN_SUCCESS;
+	}
+	case 24: { // mach_port_construct(task, options, context, &name): MPO_INSERT_SEND_RIGHT is 0x10 in the flags
+		uint32_t flags = a[1] ? *(uint32_t *)a[1] : 0;
+		return machc_alloc((flags & 0x10) != 0, (uint32_t *)a[3]);
+	}
+	case 25: // mach_port_destruct(task, name, send right delta, guard)
+		return machc_is_broker_name((uint32_t)a[1]) ? machc_destruct((uint32_t)a[1], (int32_t)a[2]) : KERN_SUCCESS;
+	case 18: // mach_port_deallocate(task, name)
+		return machc_is_broker_name((uint32_t)a[1]) ? machc_dealloc((uint32_t)a[1]) : KERN_SUCCESS;
+	case 19: // mach_port_mod_refs(task, name, right, delta)
+		return machc_is_broker_name((uint32_t)a[1]) ? machc_mod_refs((uint32_t)a[1], (uint32_t)a[2], (int32_t)a[3])
+		                                            : KERN_SUCCESS;
+	case 21: // mach_port_insert_right(task, name, poly, disposition): a send right from the receive right of the name
+		if (!machc_is_broker_name((uint32_t)a[1]))
+			return KERN_SUCCESS;
+		if ((uint32_t)a[1] != (uint32_t)a[2])
+			return 17; // KERN_INVALID_RIGHT: names are not renamed here
+		return machc_insert_send((uint32_t)a[1]);
+	case 20: return machc_move_member((uint32_t)a[1], (uint32_t)a[2]); // mach_port_move_member(task, member, set)
+	case 22: return machc_move_member((uint32_t)a[1], (uint32_t)a[2]); // mach_port_insert_member(task, name, set)
+	case 23: return machc_move_member((uint32_t)a[1], 0); // mach_port_extract_member(task, name, set)
+	// mach_port_request_notification(task, name, id, sync, notify, poly, &previous): kept quiet, nothing is sent yet
+	case 77:
+		if (stack_arg(uc, 0))
+			*(uint32_t *)stack_arg(uc, 0) = 0;
+		return KERN_SUCCESS;
 	case 10: { // vm_allocate(task, &addr, size, flags): VM_FLAGS_ANYWHERE is bit 0
 		uint64_t *addr = (uint64_t *)a[1];
 		void *p = mmap((a[3] & 1) ? NULL : (void *)*addr, a[2], PROT_READ | PROT_WRITE,
@@ -559,7 +1035,6 @@ static long mach_call(long number, long *a)
 	}
 	case 12: return munmap((void *)a[1], a[2]) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_deallocate
 	case 14: return mprotect((void *)a[1], a[2], a[4] & 7) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_protect
-	case 18: case 19: case 25: return KERN_SUCCESS; // port deallocate, mod_refs, destruct: names are not tracked yet
 	case 89: { // mach_timebase_info: nanoseconds already
 		uint32_t *info = (uint32_t *)a[0];
 		info[0] = 1, info[1] = 1;
@@ -574,13 +1049,40 @@ static long mach_call(long number, long *a)
 		return semaphore_wait_name((uint32_t)a[0], -1);
 	case 38: // semaphore_timedwait(semaphore, seconds, nanoseconds)
 		return semaphore_wait_name((uint32_t)a[0], (int64_t)(uint32_t)a[1] * 1000000000 + (uint32_t)a[2]);
-	case 47: { // mach_msg2(data, options, bits and send size, remote and local, voucher and id, ...)
-		uint32_t remote = (uint32_t)a[3];
-		if (remote == 0x103 || remote == 0x203 || remote == 0x303 || remote == 0x403)
-			return mach_kernel_message((void *)a[0], a[2], a[3], a[4], trace);
-		if (trace)
-			fprintf(stderr, "pdlinux:   message to port %x: no such destination yet\n", remote);
-		return 0x10000003; // MACH_SEND_INVALID_DEST
+	case 47: { // mach_msg2(data, options, bits|send size, remote|local, voucher|id, descs|rcv name, rcv size|prio, timeout)
+		uint64_t opt = (uint64_t)a[1];
+		uint32_t remote = (uint32_t)a[3], rcv_name = (uint32_t)((uint64_t)a[5] >> 32);
+		void *send_buf = (void *)a[0], *rcv_buf = (void *)a[0];
+		// the seventh and eighth arguments, receive size|priority and the timeout, are on the stack
+		uint32_t send_size = (uint32_t)((uint64_t)a[2] >> 32), rcv_size = (uint32_t)stack_arg(uc, 0);
+		int32_t timeout = (int32_t)stack_arg(uc, 1);
+		// MACH64_MSG_VECTOR: the data is vectors, the first one the message and where to receive it
+		if (opt & 0x100000000ull) {
+			uint64_t *v = (uint64_t *)a[0];
+			send_buf = (void *)v[0];
+			rcv_buf = v[1] ? (void *)v[1] : (void *)v[0];
+			if (((uint32_t *)v)[4])
+				send_size = ((uint32_t *)v)[4];
+			if (((uint32_t *)v)[5])
+				rcv_size = ((uint32_t *)v)[5];
+		}
+		if (opt & 1) {
+			if (remote == 0x103 || remote == 0x203 || remote == 0x303 || remote == 0x403) {
+				uint32_t r = mach_kernel_message(send_buf, a[2], a[3], a[4], trace);
+				if (rcv_buf != send_buf && (opt & 2))
+					memcpy(rcv_buf, send_buf, ((uint32_t *)send_buf)[1]);
+				return r;
+			}
+			struct machc_header h = { (uint32_t)a[2], remote, (uint32_t)((uint64_t)a[3] >> 32), (uint32_t)a[4],
+			                          (int32_t)((uint64_t)a[4] >> 32) };
+			int r = machc_send(&h, send_buf, send_size);
+			if (r != 0 || !(opt & 2))
+				return r;
+		}
+		if (opt & 2)
+			return machc_recv(rcv_name, rcv_buf, rcv_size, (opt & 0x100) ? timeout : -1, (uint32_t)(opt >> 24) & 0xf,
+			                  (opt & 4) != 0);
+		return 0;
 	}
 	default:
 		fprintf(stderr, "pdlinux: Mach trap %ld not emulated yet\n", number);
@@ -619,7 +1121,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 		if (trace)
 			fprintf(stderr, "pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
 	} else if (cls == DARWIN_CLASS_MACH) {
-		r[REG_RAX] = mach_call(number, a);
+		r[REG_RAX] = mach_call(number, a, uc);
 		if (trace && number == 15)
 			fprintf(stderr, "pdlinux:   -> %llx, address %llx\n", (unsigned long long)r[REG_RAX], (unsigned long long)*(uint64_t *)a[1]);
 		if (trace && number == 47) {

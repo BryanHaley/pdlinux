@@ -18,5 +18,6 @@ long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, ui
 void darwin_workq_register(uint64_t wqthread, uint64_t pthsize);
 long darwin_workq_request(int count, uint64_t pp);
 int darwin_workq_park(uint64_t *regs);
+void darwin_workq_after_fork(void);
 
 #endif

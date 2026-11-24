@@ -22,6 +22,13 @@ struct kevent_qos_s {
 long darwin_kevent_changes(const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout,
                            unsigned flags);
 
+long darwin_kqueue(void);
+long darwin_kevent_fd(int fd, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout,
+                      int64_t timeout_ns);
+
+int darwin_kqueue_ready(int fd);
+void darwin_kevent_after_fork(void);
+
 // in threads.c: a kevent worker for these events, as the kernel starts one
 void darwin_workq_kevent(const struct kevent_qos_s *events, int n);
 

@@ -13,6 +13,9 @@
 #include "commpage.h"
 #include "sysinfo.h"
 
+long uid_out(long uid);
+long gid_out(long gid);
+
 #define CTL_KERN 1
 #define CTL_HW 6
 #define KERN_OSTYPE 1
@@ -215,4 +218,52 @@ long darwin_statfs64(const char *path, int fd, void *out)
 		return -errno;
 	fill_statfs(&s, out);
 	return 0;
+}
+
+// proc_info(PROC_INFO_CALL_PIDINFO, pid, PROC_PIDT_SHORTBSDINFO): struct proc_bsdshortinfo from /proc. pid, ppid,
+// pgid, status, comm[16], flags, then uid, gid, ruid, rgid, svuid, svgid and a reserved word, 64 bytes
+long darwin_proc_shortinfo(long pid, long (*pid_out)(long), void *buf, size_t size)
+{
+	char path[64], line[512];
+	uint32_t info[16] = { 0 };
+	FILE *f;
+
+	if (size < 64)
+		return -EINVAL;
+	snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+	if (!(f = fopen(path, "r")))
+		return -ESRCH;
+	if (!fgets(line, sizeof(line), f)) {
+		fclose(f);
+		return -ESRCH;
+	}
+	fclose(f);
+	char *open = strchr(line, '('), *close = strrchr(line, ')');
+	if (!open || !close)
+		return -ESRCH;
+	char state = 0;
+	long ppid = 0, pgid = 0;
+	sscanf(close + 2, "%c %ld %ld", &state, &ppid, &pgid);
+	info[0] = (uint32_t)pid_out(pid);
+	info[1] = (uint32_t)pid_out(ppid);
+	info[2] = (uint32_t)pgid;
+	// SIDL 1, SRUN 2, SSLEEP 3, SSTOP 4, SZOMB 5
+	info[3] = state == 'R' ? 2 : state == 'T' ? 4 : state == 'Z' ? 5 : 3;
+	size_t n = (size_t)(close - open - 1);
+	if (n > 15)
+		n = 15;
+	memcpy(&info[4], open + 1, n);
+	snprintf(path, sizeof(path), "/proc/%ld/status", pid);
+	if ((f = fopen(path, "r"))) {
+		while (fgets(line, sizeof(line), f)) {
+			unsigned r, e, sv;
+			if (sscanf(line, "Uid: %u %u %u", &r, &e, &sv) == 3)
+				info[9] = (uint32_t)uid_out(e), info[11] = (uint32_t)uid_out(r), info[13] = (uint32_t)uid_out(sv);
+			if (sscanf(line, "Gid: %u %u %u", &r, &e, &sv) == 3)
+				info[10] = (uint32_t)gid_out(e), info[12] = (uint32_t)gid_out(r), info[14] = (uint32_t)gid_out(sv);
+		}
+		fclose(f);
+	}
+	memcpy(buf, info, 64);
+	return 64;
 }

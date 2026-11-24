@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "commpage.h"
+#include "machc.h"
+#include "machd.h"
 #include "darwin_syscalls.h"
 
 // the Mach-O file format, as it is laid out on disk
@@ -267,6 +269,30 @@ int main(int argc, char **argv, char **envp)
 		return 2;
 	}
 	// an exec from a Darwin program comes back here as: pdlinux --argv0 NAME PATH ARGS...
+	// the Mach IPC broker is this binary too
+	if (argc >= 2 && !strcmp(argv[1], "--machd"))
+		return machd_main(argc >= 3 ? argv[2] : NULL);
+	// --root-user: the host user is Darwin's root for this process and everything it starts
+	if (argc >= 3 && !strcmp(argv[1], "--root-user")) {
+		setenv("PDLINUX_ROOTLESS", "1", 1);
+		envp = environ;
+		argv += 1;
+		argc -= 1;
+	}
+	// --pid1 PROGRAM: this process plays pid 1 for itself and everything it starts
+	if (argc >= 3 && !strcmp(argv[1], "--pid1")) {
+		char pid[16];
+		snprintf(pid, sizeof(pid), "%d", (int)getpid());
+		setenv("PDLINUX_PID1", pid, 1);
+		envp = environ;
+		argv += 1;
+		argc -= 1;
+	}
+	if (argc >= 4 && !strcmp(argv[1], "--task")) {
+		machc_set_exec_task((uint32_t)strtoul(argv[2], NULL, 10));
+		argv += 2;
+		argc -= 2;
+	}
 	const char *argv0 = NULL;
 	if (argc >= 4 && !strcmp(argv[1], "--argv0")) {
 		argv0 = argv[2];
