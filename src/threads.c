@@ -1,0 +1,382 @@
+// threads.c - Darwin's bsdthread calls on host threads: each one gets its own trap stack and dispatch selector
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "kevent.h"
+#include "threads.h"
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#define PR_SYS_DISPATCH_ON 1
+#endif
+#define SELECTOR_BLOCK 1
+// libpthread passes its own stack and pthread_t with this flag, as it always does now
+#define PTHREAD_START_CUSTOM 0x01000000
+#define REDZONE 128
+#define TRAP_STACK (64 * 1024)
+
+extern __thread volatile char dispatch_selector;
+extern char pdlinux_allowed_start[], pdlinux_allowed_end[];
+
+// the thread port a thread sees from thread_self_trap: the main thread keeps 0x203, the rest carry their tid
+__thread uint32_t thread_port = 0x203;
+
+static uint64_t thread_start;
+// from bsdthread_register's registration data: where in a pthread its TSD and its mach_thread_self copy live
+static uint32_t tsd_offset, thread_self_offset;
+#define PTHREAD_START_TSD_BASE_SET 0x10000000
+#define ARCH_SET_GS 0x1001
+
+// data is struct _pthread_registration_data: version, dispatch queue offset, main qos, then the 32-bit offsets
+void darwin_bsdthread_register(uint64_t start, const void *data, uint64_t size)
+{
+	const uint8_t *d = data;
+
+	thread_start = start;
+	if (d && size >= 36) {
+		tsd_offset = *(const uint32_t *)(d + 24);
+		thread_self_offset = *(const uint32_t *)(d + 32);
+	}
+	// the packed layout puts the copied-out mutex policy at 44: mutexes on ulock, which become futexes here,
+	// instead of the psynch calls and their kernel-kept sequence words
+	if (d && size >= 48)
+		*(uint32_t *)((uint8_t *)data + 44) = 0x100;
+	// the port's offset counts from the TSD, by default TSD slot 3, _PTHREAD_TSD_SLOT_MACH_THREAD_SELF
+	if (tsd_offset)
+		thread_self_offset = tsd_offset + (thread_self_offset ? thread_self_offset : 3 * 8);
+}
+
+// ports are handed out at create time, as the kernel does, and a thread records its tid against its port once it runs
+#define MAX_PORTS 65536
+static _Atomic uint32_t next_port = 1, port_tid[MAX_PORTS];
+
+// names shaped like Mach's: an index above the fixed task, thread, host and clock ports, then generation bits 03,
+// which the unfair-lock encoding relies on (it flips the low bit to mark waiters)
+static uint32_t new_port(void)
+{
+	return ((0x10 + atomic_fetch_add(&next_port, 1) % (MAX_PORTS - 0x10)) << 8) | 3;
+}
+
+uint32_t darwin_thread_port_tid(uint32_t port)
+{
+	if (port == 0x203)
+		return (uint32_t)getpid();
+	for (int i = 0; i < 1000 && !atomic_load(&port_tid[(port >> 8) % MAX_PORTS]); i++)
+		usleep(100);
+	return atomic_load(&port_tid[(port >> 8) % MAX_PORTS]);
+}
+
+// the per-thread state syscall user dispatch needs: a stack for the trap handler and this thread's own selector
+int darwin_thread_trap_setup(void)
+{
+	stack_t ss = { .ss_size = TRAP_STACK };
+
+	ss.ss_sp = mmap(NULL, TRAP_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (ss.ss_sp == MAP_FAILED || sigaltstack(&ss, NULL) != 0)
+		return -1;
+	return prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)pdlinux_allowed_start,
+	             (unsigned long)(pdlinux_allowed_end - pdlinux_allowed_start), &dispatch_selector);
+}
+
+// the registers a new Darwin thread starts with, loaded by the stub below in this order
+struct entry {
+	uint64_t rdi, rsi, rdx, rcx, r8, r9, rsp, rip;
+};
+void pdlinux_enter_thread(const struct entry *e) __attribute__((noreturn));
+__asm__(".text\n"
+        ".globl pdlinux_enter_thread\n"
+        "pdlinux_enter_thread:\n"
+        "  mov %rdi, %rax\n"
+        "  mov 0x30(%rax), %rsp\n"
+        "  mov 0x38(%rax), %r11\n"
+        "  mov 0x08(%rax), %rsi\n"
+        "  mov 0x10(%rax), %rdx\n"
+        "  mov 0x18(%rax), %rcx\n"
+        "  mov 0x20(%rax), %r8\n"
+        "  mov 0x28(%rax), %r9\n"
+        "  mov 0x00(%rax), %rdi\n"
+        "  xor %ebp, %ebp\n"
+        "  jmp *%r11\n");
+
+struct start {
+	uint64_t pthread, func, arg, stack, flags;
+	uint32_t port;
+};
+
+// a host thread that becomes the Darwin one: registers as the kernel would set them, then libpthread's thread_start
+static void *trampoline(void *p)
+{
+	struct start s = *(struct start *)p;
+	uint32_t port = s.port;
+
+	free(p);
+	thread_port = port;
+	atomic_store(&port_tid[(port >> 8) % MAX_PORTS], (uint32_t)gettid());
+	if (darwin_thread_trap_setup() != 0)
+		syscall(SYS_exit, 127);
+	// as the kernel does: %gs at the thread's TSD, its port written into the pthread, and the flag saying so
+	if (tsd_offset) {
+		syscall(SYS_arch_prctl, ARCH_SET_GS, s.pthread + tsd_offset);
+		s.flags |= PTHREAD_START_TSD_BASE_SET;
+	}
+	struct entry e = { s.pthread, port, s.func, s.arg, s.stack, s.flags, s.stack - REDZONE, thread_start };
+	dispatch_selector = SELECTOR_BLOCK;
+	pdlinux_enter_thread(&e);
+	__builtin_unreachable();
+}
+
+// bsdthread_create(func, arg, stack, pthread, flags): returns the pthread_t
+long darwin_bsdthread_create(uint64_t func, uint64_t arg, uint64_t stack, uint64_t pthread, uint64_t flags)
+{
+	pthread_attr_t attr;
+	pthread_t host;
+	struct start *s;
+
+	if (!thread_start)
+		return -EINVAL;
+	if (!(flags & PTHREAD_START_CUSTOM))
+		return -ENOTSUP; // the kernel-allocated stack form, libpthread no longer uses it
+	s = malloc(sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	*s = (struct start){ pthread, func, arg, stack, flags, new_port() };
+	// the port is in the pthread before create returns, the parent may look at it straight away
+	if (thread_self_offset)
+		*(uint32_t *)(pthread + thread_self_offset) = s->port;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&attr, 64 * 1024);
+	// the host thread starts with every signal blocked, the Darwin side sets its own mask
+	sigset_t all, old;
+	sigfillset(&all);
+	sigdelset(&all, SIGSYS);
+	sigdelset(&all, SIGSEGV);
+	sigdelset(&all, SIGILL);
+	sigdelset(&all, SIGBUS);
+	sigdelset(&all, SIGFPE);
+	sigdelset(&all, SIGTRAP);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	int r = pthread_create(&host, &attr, trampoline, s);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	pthread_attr_destroy(&attr);
+	if (r != 0) {
+		free(s);
+		return -r;
+	}
+	return (long)pthread;
+}
+
+// bsdthread_terminate(stack, size, port, join semaphore): frees the stack the thread ran on, then ends it
+long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, uint32_t sem,
+                                int (*signal_semaphore)(uint32_t))
+{
+	(void)port;
+	if (sem && signal_semaphore)
+		signal_semaphore(sem);
+	if (size)
+		syscall(SYS_munmap, stack, size);
+	syscall(SYS_exit, 0);
+	__builtin_unreachable();
+}
+
+// the kernel workqueue libdispatch's global queues run on: requests start or wake workers, a returning worker
+// parks until the next request and then re-enters start_wqthread with REUSE, or exits after a quiet spell
+#define WQ_STACK (512 * 1024)
+#define WQ_FLAG_THREAD_PRIO_QOS 0x00004000
+#define WQ_FLAG_THREAD_OVERCOMMIT 0x00010000
+#define WQ_FLAG_THREAD_REUSE 0x00020000
+#define WQ_FLAG_THREAD_NEWSPI 0x00040000
+#define WQ_FLAG_THREAD_TSD_BASE_SET 0x00200000
+#define WQ_PENDING 256
+
+static uint64_t wq_start, pthread_size = 0x2000;
+static pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wq_cond = PTHREAD_COND_INITIALIZER;
+#define WQ_FLAG_THREAD_KEVENT 0x00080000
+#define WQ_MAX_EVENTS 16
+
+// a request for one worker: plain, or a kevent worker with the events it delivers
+struct request {
+	uint32_t flags;
+	int n;
+	struct kevent_qos_s ev[WQ_MAX_EVENTS];
+};
+static struct request pending[WQ_PENDING];
+static int npending, nparked;
+
+// this worker's pthread and stack, kept for a reuse
+static __thread uint64_t wq_self, wq_stacklow;
+
+void darwin_workq_register(uint64_t wqthread, uint64_t pthsize)
+{
+	wq_start = wqthread;
+	if (pthsize)
+		pthread_size = (pthsize + 4095) & ~4095ull;
+}
+
+// pthread_priority_t to the start flags: the QoS class is the lowest bit set in 0x3fff00, overcommit is the top bit
+static uint32_t wq_flags(uint64_t pp)
+{
+	uint32_t bits = (uint32_t)(pp >> 8) & 0x3fff, qos = bits ? (uint32_t)__builtin_ffs((int)bits) : 4;
+	uint32_t f = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_PRIO_QOS | qos;
+
+	if (pp & 0x80000000u)
+		f |= WQ_FLAG_THREAD_OVERCOMMIT;
+	return f;
+}
+
+// the registers a worker enters start_wqthread with; kevent workers find their events just below the pthread
+static void wq_entry(struct entry *e, const struct request *r)
+{
+	uint64_t top = wq_self, list = 0;
+
+	if (r->n > 0) {
+		list = (wq_self - (uint64_t)r->n * sizeof(struct kevent_qos_s)) & ~15ull;
+		memcpy((void *)list, r->ev, (size_t)r->n * sizeof(struct kevent_qos_s));
+		top = list;
+	}
+	*e = (struct entry){ wq_self, thread_port, wq_stacklow, list, r->flags, (uint64_t)r->n, (top - REDZONE) & ~15ull,
+	                     wq_start };
+}
+
+static void *wq_worker(void *p)
+{
+	struct request r = *(struct request *)p;
+	uint32_t port = new_port();
+	struct entry e;
+
+	free(p);
+	atomic_store(&port_tid[(port >> 8) % MAX_PORTS], (uint32_t)gettid());
+	uint8_t *mem = mmap(NULL, WQ_STACK + pthread_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED)
+		return NULL;
+	thread_port = port;
+	if (darwin_thread_trap_setup() != 0)
+		syscall(SYS_exit, 127);
+	wq_stacklow = (uint64_t)mem;
+	wq_self = (uint64_t)mem + WQ_STACK;
+	if (tsd_offset)
+		syscall(SYS_arch_prctl, ARCH_SET_GS, wq_self + tsd_offset);
+	wq_entry(&e, &r);
+	dispatch_selector = SELECTOR_BLOCK;
+	pdlinux_enter_thread(&e);
+}
+
+static int wq_spawn(const struct request *r)
+{
+	pthread_attr_t attr;
+	pthread_t host;
+	sigset_t all, old;
+	struct request *copy = malloc(sizeof(*copy));
+
+	if (!copy)
+		return ENOMEM;
+	*copy = *r;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&attr, 64 * 1024);
+	sigfillset(&all);
+	sigdelset(&all, SIGSYS);
+	sigdelset(&all, SIGSEGV);
+	sigdelset(&all, SIGILL);
+	sigdelset(&all, SIGBUS);
+	sigdelset(&all, SIGFPE);
+	sigdelset(&all, SIGTRAP);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	int ret = pthread_create(&host, &attr, wq_worker, copy);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	pthread_attr_destroy(&attr);
+	if (ret)
+		free(copy);
+	return ret;
+}
+
+// a parked worker takes the request, or a new one starts for it
+static int wq_submit(const struct request *r)
+{
+	pthread_mutex_lock(&wq_lock);
+	if (nparked > npending && npending < WQ_PENDING) {
+		pending[npending++] = *r;
+		pthread_cond_broadcast(&wq_cond);
+		pthread_mutex_unlock(&wq_lock);
+		return 0;
+	}
+	pthread_mutex_unlock(&wq_lock);
+	return wq_spawn(r);
+}
+
+// WQOPS_QUEUE_REQTHREADS(count, priority): parked workers take requests first, new ones start for the rest
+long darwin_workq_request(int count, uint64_t pp)
+{
+	struct request r = { wq_flags(pp), 0, { { 0 } } };
+
+	if (!wq_start || count < 0)
+		return count < 0 ? -EINVAL : 0;
+	while (count-- > 0)
+		if (wq_submit(&r) != 0)
+			return -EAGAIN;
+	return 0;
+}
+
+// the kevent engine's delivery: one kevent worker per batch, at the first event's priority
+void darwin_workq_kevent(const struct kevent_qos_s *events, int n)
+{
+	struct request r;
+
+	if (!wq_start || n <= 0)
+		return;
+	// an event whose priority carries the event-manager flag wakes libdispatch's manager, which keeps the timers
+	if ((uint32_t)events[0].qos & 0x02000000u)
+		r.flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | 0x00100000;
+	else
+		r.flags = wq_flags((uint64_t)(uint32_t)events[0].qos) | WQ_FLAG_THREAD_KEVENT;
+	r.n = n > WQ_MAX_EVENTS ? WQ_MAX_EVENTS : n;
+	memcpy(r.ev, events, (size_t)r.n * sizeof(*events));
+	wq_submit(&r);
+}
+
+// WQOPS_THREAD_RETURN: park; with a new request the registers are set to re-enter start_wqthread, 1 is returned,
+// after five quiet seconds the thread ends
+int darwin_workq_park(uint64_t *regs)
+{
+	struct timespec end;
+	struct request r;
+	int got = 0;
+
+	clock_gettime(CLOCK_REALTIME, &end);
+	end.tv_sec += 5;
+	pthread_mutex_lock(&wq_lock);
+	nparked++;
+	while (!npending)
+		if (pthread_cond_timedwait(&wq_cond, &wq_lock, &end) != 0)
+			break;
+	if (npending) {
+		r = pending[--npending];
+		got = 1;
+	}
+	nparked--;
+	pthread_mutex_unlock(&wq_lock);
+	if (!got) {
+		munmap((void *)wq_stacklow, WQ_STACK + pthread_size);
+		syscall(SYS_exit, 0);
+	}
+	r.flags |= WQ_FLAG_THREAD_REUSE;
+	struct entry e;
+	wq_entry(&e, &r);
+	memcpy(regs, &e, sizeof(e));
+	return 1;
+}

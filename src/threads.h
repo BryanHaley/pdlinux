@@ -1,0 +1,22 @@
+// threads.h - Darwin's bsdthread calls on host threads
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+#ifndef PDLINUX_THREADS_H
+#define PDLINUX_THREADS_H
+
+#include <stdint.h>
+
+extern __thread uint32_t thread_port;
+
+void darwin_bsdthread_register(uint64_t start, const void *data, uint64_t size);
+uint32_t darwin_thread_port_tid(uint32_t port);
+int darwin_thread_trap_setup(void);
+long darwin_bsdthread_create(uint64_t func, uint64_t arg, uint64_t stack, uint64_t pthread, uint64_t flags);
+long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, uint32_t sem,
+                                int (*signal_semaphore)(uint32_t));
+
+void darwin_workq_register(uint64_t wqthread, uint64_t pthsize);
+long darwin_workq_request(int count, uint64_t pp);
+int darwin_workq_park(uint64_t *regs);
+
+#endif

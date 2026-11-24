@@ -92,3 +92,77 @@ int semaphore_wait_name(uint32_t name, int64_t timeout_ns)
 		syscall(SYS_futex, (int32_t *)v, FUTEX_WAIT_PRIVATE, cur, wait, NULL, 0);
 	}
 }
+
+// psynch mutexes in first-fit mode: a waiter only needs waking, it then retries the lock in user space.
+// waits are keyed by the mutex address on a counter that each drop bumps; a short timeout covers a drop that
+// lands between the failed acquire and the wait
+#define PSYNCH_SLOTS 1024
+static _Atomic int32_t psynch_seq[PSYNCH_SLOTS];
+
+static _Atomic int32_t *psynch_slot(uint64_t addr)
+{
+	return &psynch_seq[(addr >> 3) % PSYNCH_SLOTS];
+}
+
+long psynch_mutexwait(uint64_t mutex, uint32_t mgen)
+{
+	_Atomic int32_t *c = psynch_slot(mutex);
+	int32_t seen = atomic_load(c);
+	struct timespec ts = { 0, 2000000 };
+
+	syscall(SYS_futex, (int32_t *)c, FUTEX_WAIT_PRIVATE, seen, &ts, NULL, 0);
+	return mgen;
+}
+
+long psynch_mutexdrop(uint64_t mutex)
+{
+	_Atomic int32_t *c = psynch_slot(mutex);
+
+	atomic_fetch_add(c, 1);
+	syscall(SYS_futex, (int32_t *)c, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
+	return 0;
+}
+
+// psynch condition variables: a signal or broadcast bumps the condition's counter and wakes sleepers; a waiter
+// returns one count (PTHRW_INC) when woken, a spurious EINTR when its short sleep ends first, which cond_wait allows
+#define PTHRW_INC 0x100
+
+long psynch_cvwait(uint64_t cv, uint64_t mutex, uint64_t mugen, int64_t sec, int32_t nsec)
+{
+	_Atomic int32_t *c = psynch_slot(cv);
+	int32_t seen = atomic_load(c);
+	struct timespec slice = { 0, 5000000 }, now, end;
+	int timed = sec > 0 || nsec > 0;
+
+	// the mutex was given up in user space, its waiters are told here
+	if (mutex && mugen)
+		psynch_mutexdrop(mutex);
+	if (timed) {
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		end.tv_sec += sec, end.tv_nsec += nsec;
+		if (end.tv_nsec >= 1000000000)
+			end.tv_sec++, end.tv_nsec -= 1000000000;
+	}
+	for (int i = 0; i < 400; i++) {
+		long r = syscall(SYS_futex, (int32_t *)c, FUTEX_WAIT_PRIVATE, seen, &slice, NULL, 0);
+		if (atomic_load(c) != seen || (r == 0 && atomic_load(c) != seen))
+			return PTHRW_INC;
+		if (r != 0 && errno == EAGAIN)
+			return PTHRW_INC;
+		if (timed) {
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec))
+				return -ETIMEDOUT;
+		}
+	}
+	return -EINTR;
+}
+
+long psynch_cvsignal(uint64_t cv, int all)
+{
+	_Atomic int32_t *c = psynch_slot(cv);
+
+	atomic_fetch_add(c, 1);
+	syscall(SYS_futex, (int32_t *)c, FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, NULL, NULL, 0);
+	return 0;
+}

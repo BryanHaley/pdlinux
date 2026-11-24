@@ -1,0 +1,232 @@
+// signals.c - Darwin signal actions, masks and delivery on top of Linux signals
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "signals.h"
+
+// the selector syscall user dispatch reads, owned by darwin_syscalls.c
+extern __thread volatile char dispatch_selector;
+extern void pdlinux_restorer(void);
+
+#define SELECTOR_ALLOW 0
+#define SELECTOR_BLOCK 1
+
+// Darwin's numbers above 15 differ: URG 16, STOP 17, TSTP 18, CONT 19, CHLD 20, TTIN 21, TTOU 22, IO 23, XCPU 24,
+// XFSZ 25, VTALRM 26, PROF 27, WINCH 28, INFO 29, USR1 30, USR2 31; 7 is EMT and 29 INFO, Linux has neither
+static const int to_linux[32] = { 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29,
+                                  24, 25, 26, 27, 28, 0, 10, 12 };
+static int to_darwin[65];
+
+int darwin_signal_to_linux(int sig)
+{
+	return sig > 0 && sig < 32 ? to_linux[sig] : 0;
+}
+
+static void init_tables(void)
+{
+	if (to_darwin[2])
+		return;
+	for (int d = 1; d < 32; d++)
+		if (to_linux[d])
+			to_darwin[to_linux[d]] = d;
+}
+
+// the 32-bit Darwin sigset and the Linux one; SIGSYS stays deliverable, the emulation runs on it
+static uint64_t mask_to_linux(uint32_t m)
+{
+	uint64_t out = 0;
+
+	for (int d = 1; d < 32; d++)
+		if ((m & (1u << (d - 1))) && to_linux[d])
+			out |= 1ull << (to_linux[d] - 1);
+	return out & ~(1ull << (SIGSYS - 1));
+}
+
+static uint32_t mask_to_darwin(uint64_t m)
+{
+	uint32_t out = 0;
+
+	init_tables();
+	for (int l = 1; l < 65; l++)
+		if ((m & (1ull << (l - 1))) && to_darwin[l])
+			out |= 1u << (to_darwin[l] - 1);
+	return out;
+}
+
+#define D_SA_ONSTACK 0x1
+#define D_SA_RESTART 0x2
+#define D_SA_RESETHAND 0x4
+#define D_SA_NOCLDSTOP 0x8
+#define D_SA_NODEFER 0x10
+#define D_SA_NOCLDWAIT 0x20
+#define D_SA_SIGINFO 0x40
+#define L_SA_RESTORER 0x04000000
+
+struct kernel_sigaction {
+	void *handler;
+	unsigned long flags;
+	void (*restorer)(void);
+	uint64_t mask;
+};
+
+struct action {
+	uint64_t handler;
+	uint32_t mask;
+	int32_t flags;
+};
+
+static struct action actions[32];
+
+// Darwin's siginfo: signo, errno, code, pid, uid, status, addr, value, band, padding, 104 bytes
+struct darwin_siginfo {
+	int32_t signo, err, code, pid;
+	uint32_t uid;
+	int32_t status;
+	uint64_t addr, value;
+	int64_t band;
+	uint64_t pad[7];
+};
+
+typedef void (*darwin_handler)(int, struct darwin_siginfo *, void *);
+
+// every caught signal comes here first, then runs the program's handler with its system calls trapping again
+static void deliver(int lsig, siginfo_t *si, void *ctx)
+{
+	char saved = dispatch_selector;
+	struct darwin_siginfo info;
+	char uc[1024];
+
+	(void)ctx;
+	dispatch_selector = SELECTOR_ALLOW;
+	init_tables();
+	int dsig = to_darwin[lsig];
+	if (dsig <= 0 || dsig >= 32 || actions[dsig].handler <= 1) {
+		dispatch_selector = saved;
+		return;
+	}
+	memset(&info, 0, sizeof(info));
+	memset(uc, 0, sizeof(uc));
+	info.signo = dsig;
+	info.err = si->si_errno;
+	info.code = si->si_code;
+	info.pid = si->si_pid;
+	info.uid = si->si_uid;
+	info.status = si->si_status;
+	info.addr = (uint64_t)si->si_addr;
+	darwin_handler h = (darwin_handler)actions[dsig].handler;
+	dispatch_selector = SELECTOR_BLOCK;
+	h(dsig, &info, uc);
+	dispatch_selector = saved;
+}
+
+long darwin_sigaction(int sig, const void *nsa, void *osa)
+{
+	int lsig = darwin_signal_to_linux(sig);
+
+	if (sig <= 0 || sig >= 32 || sig == 9 || sig == 17)
+		return nsa && (sig == 9 || sig == 17) ? -EINVAL : (sig <= 0 || sig >= 32 ? -EINVAL : 0);
+	if (osa) {
+		// the old action comes back as struct sigaction: handler, mask, flags
+		struct { uint64_t handler; uint32_t mask; int32_t flags; } *o = osa;
+		o->handler = actions[sig].handler;
+		o->mask = actions[sig].mask;
+		o->flags = actions[sig].flags;
+	}
+	if (!nsa)
+		return 0;
+	// the new one is struct __sigaction: handler, trampoline, mask, flags
+	const struct { uint64_t handler, tramp; uint32_t mask; int32_t flags; } *n = nsa;
+	actions[sig].handler = n->handler;
+	actions[sig].mask = n->mask;
+	actions[sig].flags = n->flags;
+	// the emulation runs on Linux SIGSYS: a Darwin SIGSYS action is kept but never installed
+	if (!lsig || lsig == SIGSYS)
+		return 0;
+	struct kernel_sigaction ksa = { 0 };
+	if (n->handler <= 1)
+		ksa.handler = (void *)n->handler;
+	else
+		ksa.handler = (void *)deliver;
+	ksa.flags = L_SA_RESTORER | (n->handler > 1 ? SA_SIGINFO : 0);
+	if (n->flags & D_SA_ONSTACK)
+		ksa.flags |= SA_ONSTACK;
+	if (n->flags & D_SA_RESTART)
+		ksa.flags |= SA_RESTART;
+	if (n->flags & D_SA_RESETHAND)
+		ksa.flags |= SA_RESETHAND;
+	if (n->flags & D_SA_NOCLDSTOP)
+		ksa.flags |= SA_NOCLDSTOP;
+	if (n->flags & D_SA_NODEFER)
+		ksa.flags |= SA_NODEFER;
+	if (n->flags & D_SA_NOCLDWAIT)
+		ksa.flags |= SA_NOCLDWAIT;
+	ksa.restorer = pdlinux_restorer;
+	ksa.mask = mask_to_linux(n->mask);
+	if (syscall(SYS_rt_sigaction, lsig, &ksa, NULL, 8) != 0)
+		return -errno;
+	return 0;
+}
+
+// how is Darwin's: 1 block, 2 unblock, 3 set
+long darwin_sigprocmask(int how, const uint32_t *set, uint32_t *oset)
+{
+	uint64_t n, o;
+	int lhow = how == 1 ? SIG_BLOCK : how == 2 ? SIG_UNBLOCK : how == 3 ? SIG_SETMASK : -1;
+
+	if (set && lhow < 0)
+		return -EINVAL;
+	if (set)
+		n = mask_to_linux(*set);
+	if (syscall(SYS_rt_sigprocmask, set ? lhow : SIG_BLOCK, set ? &n : NULL, &o, 8) != 0)
+		return -errno;
+	if (oset)
+		*oset = mask_to_darwin(o);
+	return 0;
+}
+
+long darwin_sigsuspend(uint32_t mask)
+{
+	uint64_t m = mask_to_linux(mask);
+
+	return syscall(SYS_rt_sigsuspend, &m, 8) == -1 ? -errno : 0;
+}
+
+long darwin_sigpending(uint32_t *set)
+{
+	uint64_t m;
+
+	if (syscall(SYS_rt_sigpending, &m, 8) != 0)
+		return -errno;
+	if (set)
+		*set = mask_to_darwin(m);
+	return 0;
+}
+
+// Darwin's stack_t is sp, size, flags; Linux's is sp, flags, size. SS_ONSTACK is 1 on both, SS_DISABLE 4 and 2
+long darwin_sigaltstack(const void *ss, void *oss)
+{
+	struct { uint64_t sp, size; int32_t flags; } const *d = ss;
+	stack_t l, lo;
+
+	if (d) {
+		l.ss_sp = (void *)d->sp;
+		l.ss_size = d->size;
+		l.ss_flags = (d->flags & 4) ? SS_DISABLE : 0;
+	}
+	if (syscall(SYS_sigaltstack, d ? &l : NULL, &lo) != 0)
+		return -errno;
+	if (oss) {
+		struct { uint64_t sp, size; int32_t flags; } *o = oss;
+		o->sp = (uint64_t)lo.ss_sp;
+		o->size = lo.ss_size;
+		o->flags = ((lo.ss_flags & SS_ONSTACK) ? 1 : 0) | ((lo.ss_flags & SS_DISABLE) ? 4 : 0);
+	}
+	return 0;
+}

@@ -11,4 +11,10 @@ int semaphore_is_name(uint32_t name);
 int semaphore_signal_name(uint32_t name, int all);
 int semaphore_wait_name(uint32_t name, int64_t timeout_ns);
 
+long psynch_mutexwait(uint64_t mutex, uint32_t mgen);
+long psynch_mutexdrop(uint64_t mutex);
+
+long psynch_cvwait(uint64_t cv, uint64_t mutex, uint64_t mugen, int64_t sec, int32_t nsec);
+long psynch_cvsignal(uint64_t cv, int all);
+
 #endif
