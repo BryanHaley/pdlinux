@@ -1,0 +1,13 @@
+// darwin_syscalls.h - Darwin system call emulation on Linux, through Syscall User Dispatch
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+#ifndef PDLINUX_DARWIN_SYSCALLS_H
+#define PDLINUX_DARWIN_SYSCALLS_H
+
+// installs the trap handler and turns dispatch on, with the loader's own calls still let through
+void darwin_syscalls_start(void);
+
+// from now on the program's syscall instructions trap into the emulation
+void darwin_syscalls_block(void);
+
+#endif

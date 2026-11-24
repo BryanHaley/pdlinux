@@ -1,0 +1,320 @@
+// pdlinux.c - runs an x86_64 Mach-O program on Linux: maps its segments, builds the stack the macOS kernel would, and jumps to it
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "commpage.h"
+#include "darwin_syscalls.h"
+
+// the Mach-O file format, as it is laid out on disk
+#define MH_MAGIC_64 0xfeedfacfu
+#define CPU_TYPE_X86_64 0x01000007
+#define MH_EXECUTE 2
+#define MH_DYLINKER 7
+#define MH_PIE 0x200000u
+#define LC_SEGMENT_64 0x19
+#define LC_UNIXTHREAD 0x5
+#define LC_MAIN (0x28 | 0x80000000u)
+#define LC_LOAD_DYLINKER 0xe
+#define x86_THREAD_STATE64 4
+
+struct mach_header_64 {
+	uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
+};
+
+struct load_command {
+	uint32_t cmd, cmdsize;
+};
+
+struct segment_command_64 {
+	uint32_t cmd, cmdsize;
+	char segname[16];
+	uint64_t vmaddr, vmsize, fileoff, filesize;
+	int32_t maxprot, initprot;
+	uint32_t nsects, flags;
+};
+
+struct entry_point_command {
+	uint32_t cmd, cmdsize;
+	uint64_t entryoff, stacksize;
+};
+
+// LC_UNIXTHREAD: flavor, count, then the x86_64 thread state, rip is its 17th register
+struct thread_command {
+	uint32_t cmd, cmdsize, flavor, count;
+	uint64_t regs[21];
+};
+
+static void die(const char *what, const char *detail)
+{
+	fprintf(stderr, "pdlinux: %s%s%s\n", what, detail ? ": " : "", detail ? detail : "");
+	exit(127);
+}
+
+// VM_PROT_READ 1, WRITE 2, EXECUTE 4 are the same bits as PROT_*
+static int prot_of(int32_t vmprot)
+{
+	return vmprot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+}
+
+// where the program's code starts and where it wants to start running
+struct image {
+	uint64_t slide, text_base, entry;
+	int has_main, has_thread, has_dylinker;
+	char dylinker[1024];
+};
+
+static void map_image(const char *path, struct image *img, int slid)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	struct stat st;
+	uint8_t *file;
+
+	if (fd < 0)
+		die("cannot open", path);
+	if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mach_header_64))
+		die("not a Mach-O file", path);
+	file = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (file == MAP_FAILED)
+		die("cannot read", path);
+
+	const struct mach_header_64 *mh = (const void *)file;
+	if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64)
+		die("not an x86_64 Mach-O", path);
+	if (mh->filetype != MH_EXECUTE && mh->filetype != MH_DYLINKER)
+		die("not an executable or dyld", path);
+	memset(img, 0, sizeof(*img));
+
+	// dyld goes wherever there's room, like the kernel slides it: reserve its whole span, then place the segments in it
+	uint64_t lo = UINT64_MAX, hi = 0;
+	const uint8_t *scan = file + sizeof(*mh);
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *cmd = (const void *)scan;
+		if (cmd->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const void *)scan;
+			if (seg->vmsize && (seg->initprot || seg->maxprot)) {
+				lo = seg->vmaddr < lo ? seg->vmaddr : lo;
+				hi = seg->vmaddr + seg->vmsize > hi ? seg->vmaddr + seg->vmsize : hi;
+			}
+		}
+		scan += cmd->cmdsize;
+	}
+	int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+	if (slid && hi > lo) {
+		void *base = mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (base == MAP_FAILED)
+			die("cannot reserve space for", path);
+		img->slide = (uint64_t)base - lo;
+		map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+	}
+
+	const uint8_t *lc = file + sizeof(*mh);
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *cmd = (const void *)lc;
+
+		if (lc + sizeof(*cmd) > file + st.st_size || cmd->cmdsize < sizeof(*cmd))
+			die("truncated load commands", path);
+		if (cmd->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const void *)lc;
+
+			// the page-zero guard is a reservation of nothing, Linux keeps low memory unmapped anyway
+			if (seg->vmsize == 0 || (seg->initprot == 0 && seg->maxprot == 0))
+				goto next;
+			uint64_t base = seg->vmaddr + img->slide;
+			uint8_t *at = mmap((void *)base, seg->vmsize, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+			if (at == MAP_FAILED || (uint64_t)at != base)
+				die("cannot map segment", seg->segname);
+			if (seg->filesize)
+				memcpy(at, file + seg->fileoff, seg->filesize);
+			if (mprotect(at, seg->vmsize, prot_of(seg->initprot)) != 0)
+				die("cannot protect segment", seg->segname);
+			if (strncmp(seg->segname, "__TEXT", 16) == 0)
+				img->text_base = base;
+		} else if (cmd->cmd == LC_MAIN) {
+			img->entry = ((const struct entry_point_command *)lc)->entryoff;
+			img->has_main = 1;
+		} else if (cmd->cmd == LC_UNIXTHREAD) {
+			const struct thread_command *th = (const void *)lc;
+
+			if (th->flavor != x86_THREAD_STATE64)
+				die("LC_UNIXTHREAD is not x86_64 thread state", path);
+			img->entry = th->regs[16];
+			img->has_thread = 1;
+		} else if (cmd->cmd == LC_LOAD_DYLINKER) {
+			// the name sits at the offset its lc_str gives, from the start of the command
+			uint32_t off = *(const uint32_t *)(lc + 8);
+			img->has_dylinker = 1;
+			snprintf(img->dylinker, sizeof(img->dylinker), "%s", (const char *)lc + off);
+		}
+	next:
+		lc += cmd->cmdsize;
+	}
+	if (img->has_main)
+		img->entry += img->text_base;
+	else if (img->has_thread)
+		img->entry += img->slide;
+	else
+		die("no entry point", path);
+	munmap(file, st.st_size);
+	close(fd);
+}
+
+// the stack a static macOS program starts with: argc, argv, NULL, envp, NULL, apple strings, NULL
+static uint64_t *build_stack(int argc, char **argv, char **envp, const char *exec_path, uint64_t main_header)
+{
+	size_t envc = 0, stack_size = 8 << 20;
+	uint8_t *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
+	static char apple_path[4096];
+
+	if (stack == MAP_FAILED)
+		die("cannot allocate the stack", NULL);
+	while (envp[envc])
+		envc++;
+	snprintf(apple_path, sizeof(apple_path), "executable_path=%s", exec_path);
+
+	size_t words = 1 + 1 + (size_t)argc + 1 + envc + 1 + 1 + 1;
+	uint64_t *sp = (uint64_t *)(stack + stack_size) - words;
+	// 16-byte alignment at the point of entry, as the ABI expects with argc on top
+	sp = (uint64_t *)((uintptr_t)sp & ~(uintptr_t)15);
+
+	// dyld is handed the main program's Mach-O header above argc, a static program starts at argc
+	uint64_t *w = sp;
+	if (main_header)
+		*w++ = main_header;
+	*w++ = (uint64_t)argc;
+	for (int i = 0; i < argc; i++)
+		*w++ = (uint64_t)argv[i];
+	*w++ = 0;
+	for (size_t i = 0; i < envc; i++)
+		*w++ = (uint64_t)envp[i];
+	*w++ = 0;
+	*w++ = (uint64_t)apple_path;
+	*w++ = 0;
+	return sp;
+}
+
+// a static program's own start code reads argc from the stack, LC_MAIN programs are handed main's arguments
+typedef int (*main_fn)(int, char **, char **, char **);
+
+// a script runs its interpreter, through this loader again; a Linux program runs as it is
+static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **envp)
+{
+	char head[256] = { 0 };
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	ssize_t n = read(fd, head, sizeof(head) - 1);
+	close(fd);
+	if (n >= 4 && !memcmp(head, "\177ELF", 4)) {
+		execve(path, argv, envp);
+		die("cannot run the Linux program", path);
+	}
+	if (n < 3 || head[0] != '#' || head[1] != '!')
+		return;
+	char *line = head + 2, *end = strchr(line, '\n');
+	if (end)
+		*end = 0;
+	while (*line == ' ' || *line == '\t')
+		line++;
+	char *interp = line, *arg = NULL;
+	while (*line && *line != ' ' && *line != '\t')
+		line++;
+	if (*line) {
+		*line++ = 0;
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (*line)
+			arg = line;
+	}
+	char rooted_interp[2048], self[2048];
+	const char *root = getenv("PDLINUX_ROOT");
+	ssize_t sl = readlink("/proc/self/exe", self, sizeof(self) - 1);
+	if (sl < 0)
+		die("cannot find this loader", "/proc/self/exe");
+	self[sl] = 0;
+	snprintf(rooted_interp, sizeof(rooted_interp), "%s%s", root && interp[0] == '/' ? root : "", interp);
+	char **nargv = calloc((size_t)argc + 6, sizeof(char *));
+	int i = 0;
+	nargv[i++] = self;
+	nargv[i++] = "--argv0";
+	nargv[i++] = interp;
+	nargv[i++] = rooted_interp;
+	if (arg)
+		nargv[i++] = arg;
+	nargv[i++] = (char *)path;
+	for (int k = 1; k < argc; k++)
+		nargv[i++] = argv[k];
+	execve(self, nargv, envp);
+	die("cannot run the interpreter", rooted_interp);
+}
+
+int main(int argc, char **argv, char **envp)
+{
+	struct image img;
+
+	if (argc < 2) {
+		fprintf(stderr, "usage: pdlinux program [arguments]\n");
+		return 2;
+	}
+	// an exec from a Darwin program comes back here as: pdlinux --argv0 NAME PATH ARGS...
+	const char *argv0 = NULL;
+	if (argc >= 4 && !strcmp(argv[1], "--argv0")) {
+		argv0 = argv[2];
+		argv += 2;
+		argc -= 2;
+	}
+	const char *path = argv[1];
+	exec_shebang_or_elf(path, argc - 1, argv + 1, envp);
+	commpage_map();
+	map_image(path, &img, 0);
+	if (argv0)
+		argv[1] = (char *)argv0;
+
+	uint64_t main_header = 0;
+	if (img.has_dylinker) {
+		// dyld from the PureDarwin root when one is given, its own entry point, the program's header on its stack
+		char dyld_path[2048];
+		const char *root = getenv("PDLINUX_ROOT");
+		struct image dyld;
+
+		snprintf(dyld_path, sizeof(dyld_path), "%s%s", root ? root : "", img.dylinker);
+		main_header = img.text_base;
+		map_image(dyld_path, &dyld, 1);
+		if (!dyld.has_thread)
+			die("dyld has no LC_UNIXTHREAD entry", dyld_path);
+		img.entry = dyld.entry;
+		img.has_main = 0;
+		img.has_thread = 1;
+	}
+
+	uint64_t *sp = build_stack(argc - 1, argv + 1, envp, path, main_header);
+	darwin_syscalls_start();
+	if (img.has_main) {
+		char **pargv = (char **)(sp + 1), **penvp = pargv + (argc - 1) + 1, **papple = penvp;
+
+		while (*papple)
+			papple++;
+		papple++;
+		darwin_syscalls_block();
+		exit(((main_fn)img.entry)(argc - 1, pargv, penvp, papple));
+	}
+	// LC_UNIXTHREAD: enter like the kernel would, the new stack with argc on top and nothing else set up
+	darwin_syscalls_block();
+	__asm__ volatile("mov %0, %%rsp\n\t"
+	                 "xor %%rbp, %%rbp\n\t"
+	                 "jmp *%1\n\t"
+	                 :
+	                 : "r"(sp), "r"(img.entry)
+	                 : "memory");
+	__builtin_unreachable();
+}
