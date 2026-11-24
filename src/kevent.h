@@ -30,6 +30,12 @@ int darwin_kqueue_ready(int fd);
 void darwin_kevent_after_fork(void);
 
 // in threads.c: a kevent worker for these events, as the kernel starts one
+int darwin_workq_manager_busy(void);
+void darwin_kevent_wake(void);
 void darwin_workq_kevent(const struct kevent_qos_s *events, int n);
+void darwin_workq_workloop(uint64_t id, const struct kevent_qos_s *events, int n, uint32_t qos);
+long darwin_kevent_id(uint64_t id, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout);
+void darwin_kevent_fd_closed(int fd);
+void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *changes, int nchanges);
 
 #endif

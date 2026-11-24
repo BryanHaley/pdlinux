@@ -28,6 +28,8 @@
 #define RIGHT_SEND_ONCE 4
 #define RIGHT_PORT_SET 8
 
+#define MAX_PORT_SETS 4
+
 struct msg {
 	struct msg *next;
 	uint32_t len;
@@ -36,7 +38,7 @@ struct msg {
 
 struct port {
 	int used, receiver; // receiver task, -1 once the receive right is gone
-	int is_set, set; // a port set, or the set a port belongs to
+	int is_set, sets[MAX_PORT_SETS]; // a port set, or the sets a port belongs to, 0 for none
 	int kobject; // a task port: the task it stands for (index + 1); messages to it are kernel calls, dropped here
 	int qlen;
 	struct msg *head, *tail;
@@ -67,6 +69,7 @@ static struct port ports[MAX_PORTS];
 static struct waiter waiters[MAX_CONNS];
 static int nwaiters;
 static int root_task;
+static int btrace; // PDLINUX_MACHD_TRACE: sends and receives, one line each
 // the bootstrap port pid 1 published: launchd sets its own afterwards back to null and hands it to what it starts
 static int root_bootstrap;
 
@@ -87,6 +90,7 @@ static int new_port(int receiver)
 			ports[i].receiver = receiver;
 			return i;
 		}
+	fprintf(stderr, "machd: out of ports\n");
 	return 0;
 }
 
@@ -116,6 +120,7 @@ static struct entry *new_entry(struct task *t, int port)
 			t->names[i].port = port;
 			return &t->names[i];
 		}
+	fprintf(stderr, "machd: pid %d is out of port names\n", t->dpid);
 	return NULL;
 }
 
@@ -261,8 +266,14 @@ static uint32_t deliver(struct task *t, struct port *p, uint32_t local_name, uin
 				uint32_t *name = (uint32_t *)d;
 				*name = insert(t, (int)*name, d[10]);
 				d += 12;
-			} else
+			} else {
+				if (type == 2) {
+					uint32_t *names = (uint32_t *)(o->msg + o->msg_size + *(uint64_t *)d);
+					for (uint32_t k = 0; k < *(uint32_t *)(d + 12); k++)
+						names[k] = names[k] ? insert(t, (int)names[k], d[10]) : 0;
+				}
 				d += 16;
+			}
 		}
 	}
 	uint8_t *tr = o->msg + w->msg_size + w->ool_size;
@@ -293,13 +304,21 @@ static uint32_t deliver(struct task *t, struct port *p, uint32_t local_name, uin
 	return total;
 }
 
+static int in_set(int port, int set)
+{
+	for (int i = 0; i < MAX_PORT_SETS; i++)
+		if (ports[port].sets[i] == set)
+			return 1;
+	return 0;
+}
+
 // where a receive on this port or set finds its next message, 0 when nothing is queued
 static int ready_port(int port)
 {
 	if (!ports[port].is_set)
 		return ports[port].head ? port : 0;
 	for (int i = 1; i < MAX_PORTS; i++)
-		if (ports[i].used && ports[i].set == port && ports[i].head)
+		if (ports[i].used && in_set(i, port) && ports[i].head)
 			return i;
 	return 0;
 }
@@ -311,7 +330,7 @@ static int queued(int port)
 	if (!ports[port].is_set)
 		return ports[port].qlen;
 	for (int i = 1; i < MAX_PORTS; i++)
-		if (ports[i].used && ports[i].set == port)
+		if (ports[i].used && in_set(i, port))
 			n += ports[i].qlen;
 	return n;
 }
@@ -331,12 +350,16 @@ static void wake_waiters(int port_id)
 		struct waiter *w = &waiters[i];
 		struct task *t = &tasks[w->task];
 		struct entry *e = by_name(t, w->name);
-		if (!e || !ports[port_id].head || (e->port != port_id && !(ports[e->port].is_set && ports[port_id].set == e->port)))
+		if (btrace && (!e || e->port != port_id))
+			fprintf(stderr, "machd: waiter pid %d name %x (port %d) not for port %d\n", t->dpid, w->name, e ? e->port : -1, port_id);
+		if (!e || !ports[port_id].head || (e->port != port_id && !(ports[e->port].is_set && in_set(port_id, e->port))))
 			continue;
 		static uint8_t buf[MACHD_MAX_MSG];
 		int big;
 		uint32_t local = e->port == port_id ? w->name : member_name(t, port_id);
 		uint32_t n = deliver(t, &ports[port_id], local, buf, w->max, w->trailer, &big);
+		if (btrace)
+			fprintf(stderr, "machd: woke pid %d on port %d: %s %u bytes\n", t->dpid, port_id, big ? "too large," : "", n);
 		if (big)
 			send_reply(w->conn, MACHD_RCV_TOO_LARGE, &n, 4);
 		else
@@ -344,6 +367,58 @@ static void wake_waiters(int port_id)
 		waiters[i] = waiters[--nwaiters];
 		i--;
 	}
+}
+
+// a MIG call on another task's task port: the broker answers for the kernel. The calls launchd makes on its jobs'
+// task ports (exception ports, special ports, policies) succeed without effect here; anything else is MIG_BAD_ID.
+// The reply goes to the request's reply port the way a kernel reply would: header, NDR record, return code
+static int32_t kobject_reply(struct task *t, struct machd_wire *w, int dest)
+{
+	struct header *h = (struct header *)w->msg;
+	int rresult = 0;
+	uint32_t disp = h->bits >> 8 & 0x1f;
+
+	(void)dest;
+	if (!h->local || !disp)
+		return 0;
+	int reply = take(t, h->local, (int)disp, &rresult);
+	if (!reply || ports[reply].receiver < 0)
+		return 0;
+	int32_t id = h->id;
+	// task.defs 3400s: set exception ports, set special port, policy, info calls, suspend and resume
+	int ok = (id >= 3400 && id < 3500) || (id >= 3600 && id < 3700) || (id >= 2400 && id < 2500);
+	struct {
+		struct machd_wire w;
+		struct header h;
+		uint8_t ndr[8];
+		int32_t ret;
+	} r;
+	memset(&r, 0, sizeof(r));
+	r.w.msg_size = sizeof(struct header) + 12;
+	r.w.sender_pid = 0;
+	r.w.dest_disp = (uint8_t)rresult;
+	r.h.bits = 0;
+	r.h.size = r.w.msg_size;
+	r.h.remote = (uint32_t)reply;
+	r.h.local = 0;
+	r.h.id = id + 100;
+	r.ndr[4] = 1; // NDR int representation: little endian
+	r.ret = ok ? 0 : -303; // KERN_SUCCESS or MIG_BAD_ID
+	struct msg *m = malloc(sizeof(*m) + sizeof(r));
+	if (!m)
+		return 0;
+	m->next = NULL;
+	m->len = sizeof(r);
+	memcpy(m->data, &r, sizeof(r));
+	struct port *p = &ports[reply];
+	if (p->tail)
+		p->tail->next = m;
+	else
+		p->head = m;
+	p->tail = m;
+	p->qlen++;
+	wake_waiters(reply);
+	return 0;
 }
 
 static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
@@ -355,7 +430,7 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	if (!dest)
 		return MACHD_SEND_INVALID_DEST;
 	if (ports[dest].kobject)
-		return 0; // a call on another task's task port: not carried out here, the message is consumed
+		return kobject_reply(t, w, dest);
 	if (ports[dest].receiver < 0)
 		return MACHD_SEND_INVALID_DEST;
 	int reply = 0;
@@ -381,6 +456,15 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 				d += 12;
 			} else if (type == 1) {
 				d += 16;
+			} else if (type == 2) {
+				// the names sit in the out-of-line area; each becomes a port id, the right as for a single port
+				uint32_t *names = (uint32_t *)(w->msg + w->msg_size + *(uint64_t *)d);
+				int res = 0;
+				for (uint32_t k = 0; k < *(uint32_t *)(d + 12); k++)
+					names[k] = names[k] ? (uint32_t)take(t, names[k], d[10], &res) : 0;
+				if (res)
+					d[10] = (uint8_t)res;
+				d += 16;
 			} else
 				return MACHD_SEND_INVALID_TYPE;
 		}
@@ -397,6 +481,10 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	m->len = len;
 	memcpy(m->data, w, len);
 	struct port *p = &ports[dest];
+	if (btrace)
+		fprintf(stderr, "machd: send id %d from pid %d to port %d (receiver pid %d, set %d), queue %d\n", h->id, t->dpid,
+		        dest, ports[dest].receiver >= 0 && ports[dest].receiver < MAX_TASKS ? tasks[ports[dest].receiver].dpid : -1,
+		        ports[dest].sets[0], p->qlen + 1);
 	if (p->tail)
 		p->tail->next = m;
 	else
@@ -420,6 +508,111 @@ static void destroy_receive(struct task *t, struct entry *e)
 }
 
 static int conn_task[MAX_CONNS];
+
+// a process that has gone takes its receive rights with it, and the ports nothing names any more are freed for reuse
+static void mark_msg_ports(const struct msg *m, uint8_t *mark)
+{
+	const struct machd_wire *w = (const struct machd_wire *)m->data;
+	const struct header *h = (const struct header *)w->msg;
+
+	if (h->local > 0 && h->local < MAX_PORTS)
+		mark[h->local] = 1;
+	if (h->bits & 0x80000000u) {
+		const uint8_t *d = w->msg + sizeof(struct header) + 4;
+		uint32_t count = *(const uint32_t *)(w->msg + sizeof(struct header));
+		for (uint32_t i = 0; i < count; i++) {
+			if (d[11] == 0) {
+				uint32_t id = *(const uint32_t *)d;
+				if (id > 0 && id < MAX_PORTS)
+					mark[id] = 1;
+				d += 12;
+			} else {
+				if (d[11] == 2) {
+					const uint32_t *ids = (const uint32_t *)(w->msg + w->msg_size + *(const uint64_t *)d);
+					for (uint32_t k = 0; k < *(const uint32_t *)(d + 12); k++)
+						if (ids[k] > 0 && ids[k] < MAX_PORTS)
+							mark[ids[k]] = 1;
+				}
+				d += 16;
+			}
+		}
+	}
+}
+
+static void collect_ports(void)
+{
+	static uint8_t mark[MAX_PORTS];
+
+	memset(mark, 0, sizeof(mark));
+	for (int i = 1; i < MAX_TASKS; i++) {
+		struct task *t = &tasks[i];
+		if (!t->used)
+			continue;
+		for (int n = 0; n < MAX_NAMES; n++)
+			if (t->names[n].port > 0 && t->names[n].port < MAX_PORTS)
+				mark[t->names[n].port] = 1;
+		for (int w = 0; w < 8; w++) {
+			if (t->special[w] > 0 && t->special[w] < MAX_PORTS)
+				mark[t->special[w]] = 1;
+			if (t->child_special[w] > 0 && t->child_special[w] < MAX_PORTS)
+				mark[t->child_special[w]] = 1;
+		}
+		if (t->task_port > 0 && t->task_port < MAX_PORTS)
+			mark[t->task_port] = 1;
+	}
+	for (int p = 1; p < MAX_PORTS; p++)
+		if (ports[p].used)
+			for (const struct msg *m = ports[p].head; m; m = m->next)
+				mark_msg_ports(m, mark);
+	int live = 0, freed = 0;
+	for (int p = 1; p < MAX_PORTS; p++)
+		if (ports[p].used && !mark[p]) {
+			freed++;
+			free_queue(&ports[p]);
+			ports[p].used = 0;
+			for (int q = 1; q < MAX_PORTS; q++)
+				for (int j = 0; j < MAX_PORT_SETS; j++)
+					if (ports[q].used && ports[q].sets[j] == p)
+						ports[q].sets[j] = 0;
+		} else if (ports[p].used)
+			live++;
+	if (btrace)
+		fprintf(stderr, "machd: freed %d ports, %d left\n", freed, live);
+}
+
+static void release_task(int ti)
+{
+	struct task *t = &tasks[ti];
+
+	for (int n = 0; n < MAX_NAMES; n++)
+		if (t->names[n].port && (t->names[n].rights & RIGHT_RECEIVE))
+			destroy_receive(t, &t->names[n]);
+	for (int n = 0; n < nwaiters; n++)
+		if (waiters[n].task == ti)
+			waiters[n--] = waiters[--nwaiters];
+	memset(t, 0, sizeof(*t));
+}
+
+// tasks whose process is gone and that no connection is attached to; an exec briefly has no connection
+// but the process is still there, so only a vanished process counts
+static void reap_tasks(void)
+{
+	int released = 0;
+
+	for (int i = 1; i < MAX_TASKS; i++) {
+		if (!tasks[i].used || i == root_task || tasks[i].pid <= 0)
+			continue;
+		int attached = 0;
+		for (int c = 0; c < MAX_CONNS && !attached; c++)
+			attached = conn_task[c] == i;
+		if (attached || kill(tasks[i].pid, 0) == 0 || errno != ESRCH)
+			continue;
+		release_task(i);
+		released = 1;
+	}
+	if (released)
+		collect_ports();
+}
 
 // Darwin pids, 1 to 99999 as on macOS (launchd refuses anything larger), against the Linux pids they stand for.
 // A parent asking about a child it just forked reserves the child's number, the child claims it when it connects;
@@ -651,24 +844,58 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		}
 		ports[port].is_set = 1;
 		e->rights = RIGHT_PORT_SET;
+		if (btrace)
+			fprintf(stderr, "machd: pid %d made port set %d (name %x)\n", t->dpid, port, e->name);
 		send_reply(fd, 0, &e->name, 4);
 		return;
 	}
-	case MACHD_MOVE_MEMBER: { // member, set (0 takes it out of any set)
+	case MACHD_MOVE_MEMBER: { // member, set, mode: 0 move (0 takes it out of every set), 1 insert, 2 extract
 		struct entry *m = by_name(t, a[0]), *set = a[1] ? by_name(t, a[1]) : NULL;
 		if (!m || !(m->rights & RIGHT_RECEIVE) || (a[1] && (!set || !(set->rights & RIGHT_PORT_SET)))) {
+			if (btrace)
+				fprintf(stderr, "machd: pid %d move %x into %x refused\n", t->dpid, a[0], a[1]);
 			send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
 			return;
 		}
-		ports[m->port].set = set ? set->port : 0;
+		int *sets = ports[m->port].sets, sp = set ? set->port : 0;
+		if (a[2] == 0)
+			memset(sets, 0, sizeof(ports[0].sets));
+		if (sp && a[2] == 2) {
+			for (int i = 0; i < MAX_PORT_SETS; i++)
+				if (sets[i] == sp)
+					sets[i] = 0;
+		} else if (sp && !in_set(m->port, sp)) {
+			int i = 0;
+			while (i < MAX_PORT_SETS && sets[i])
+				i++;
+			if (i == MAX_PORT_SETS) {
+				send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
+				return;
+			}
+			sets[i] = sp;
+		}
+		if (btrace)
+			fprintf(stderr, "machd: pid %d moved port %d into set %d\n", t->dpid, m->port, sp);
 		send_reply(fd, 0, NULL, 0);
-		if (set)
+		if (set && a[2] != 2)
 			wake_waiters(m->port);
 		return;
 	}
 	case MACHD_PID_TO_DARWIN: { // a Linux pid, e.g. a child just forked: its Darwin pid, reserved if new
 		uint32_t d = (uint32_t)dpid_for((int)a[0], 0, 0);
 		send_reply(fd, 0, &d, 4);
+		return;
+	}
+	case MACHD_LIST_PIDS: { // the live processes, as pairs of Darwin pid and Linux pid
+		uint32_t pairs[512];
+		int n = 0;
+		for (int d = 1; d < MAX_DPID && n < 256; d++)
+			if (dpid_linux[d] > 0 && kill(dpid_linux[d], 0) == 0) {
+				pairs[2 * n] = (uint32_t)d;
+				pairs[2 * n + 1] = (uint32_t)dpid_linux[d];
+				n++;
+			}
+		send_reply(fd, 0, pairs, (uint32_t)n * 8);
 		return;
 	}
 	case MACHD_PID_TO_LINUX: { // a Darwin pid: the Linux one, 0 if none
@@ -697,6 +924,20 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		if (e && ports[e->port].kobject)
 			pid = (uint32_t)tasks[ports[e->port].kobject - 1].dpid;
 		send_reply(fd, pid ? 0 : MACHD_KERN_INVALID_ARGUMENT, &pid, 4);
+		return;
+	}
+	case MACHD_SET_MEMBERS: { // set name: the names of the receive rights in it
+		struct entry *s = by_name(t, a[0]);
+		uint32_t names[256];
+		int n = 0;
+		if (!s || !(s->rights & RIGHT_PORT_SET)) {
+			send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
+			return;
+		}
+		for (int i = 0; i < MAX_NAMES && n < 256; i++)
+			if (t->names[i].port && (t->names[i].rights & RIGHT_RECEIVE) && in_set(t->names[i].port, s->port))
+				names[n++] = t->names[i].name;
+		send_reply(fd, 0, names, (uint32_t)n * 4);
 		return;
 	}
 	case MACHD_FORK_SNAPSHOT: // about to fork: the child gets the special ports as they are now, as a fork copies them
@@ -728,6 +969,9 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			return;
 		}
 		int from = ready_port(e->port);
+		if (btrace)
+			fprintf(stderr, "machd: recv by pid %d on port %d%s: %s\n", t->dpid, e->port, ports[e->port].is_set ? " (set)" : "",
+			        from ? "ready" : "waits");
 		if (from) {
 			static uint8_t buf[MACHD_MAX_MSG];
 			int big;
@@ -801,8 +1045,10 @@ int machd_main(const char *given)
 	static struct pollfd pfds[MAX_CONNS];
 	static uint8_t payload[MACHD_MAX_MSG + 64];
 	int npfds = 0, had_clients = 0;
+	uint64_t last_reap = 0;
 
 	signal(SIGPIPE, SIG_IGN);
+	btrace = getenv("PDLINUX_MACHD_TRACE") != NULL;
 	for (int i = 0; i < MAX_CONNS; i++)
 		conn_task[i] = -1;
 	if (given)
@@ -829,8 +1075,14 @@ int machd_main(const char *given)
 			}
 		if (had_clients && npfds == 1)
 			break;
+		if (timeout < 0 || timeout > 2000)
+			timeout = 2000;
 		poll(pfds, (nfds_t)npfds, timeout);
 		now = now_ms();
+		if (now - last_reap >= 2000) {
+			reap_tasks();
+			last_reap = now;
+		}
 		for (int i = 0; i < nwaiters; i++)
 			if (waiters[i].deadline && waiters[i].deadline <= now) {
 				send_reply(waiters[i].conn, MACHD_RCV_TIMED_OUT, NULL, 0);

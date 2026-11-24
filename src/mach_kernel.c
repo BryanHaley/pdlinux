@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -11,6 +12,7 @@
 #include "mach_kernel.h"
 #include "machc.h"
 #include "semaphores.h"
+#include "threads.h"
 
 // the message layouts, from xnu's mach/message.h and the MIG wire format
 struct msg_header {
@@ -36,9 +38,13 @@ static const struct ndr_record ndr = { 0, 0, 0, 0, 1, 0, 0, 0 };
 #define TASK_GET_SPECIAL_PORT_ID 3409
 #define TASK_SET_SPECIAL_PORT_ID 3410
 #define SEMAPHORE_CREATE_ID 3418
+#define SEMAPHORE_DESTROY_ID 3419
 #define HOST_GET_CLOCK_SERVICE_ID 206
 #define CLOCK_GET_TIME_ID 1000
 #define CLOCK_PORT_NAME 0x403
+#define IO_MASTER_PORT_NAME 0x503
+#define HOST_GET_IO_MASTER_ID 205
+#define KERN_IO_UNSUPPORTED ((int32_t)0xe00002c7) // kIOReturnUnsupported
 #define MACH_MSGH_BITS_COMPLEX 0x80000000u
 #define MACH_MSG_TYPE_PORT_SEND 17
 #define MACH_MSG_PORT_DESCRIPTOR 0
@@ -168,6 +174,9 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 
 	if (trace)
 		fprintf(stderr, "pdlinux:   message %d to port %x\n", copy.id, remote);
+	// the IOKit main port is there to be asked and has no devices to show
+	if (remote == IO_MASTER_PORT_NAME)
+		return reply_simple(buf, &copy, KERN_IO_UNSUPPORTED);
 	switch (copy.id) {
 	case HOST_INFO_ID:
 		if (trace) {
@@ -175,6 +184,8 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 			fprintf(stderr, "pdlinux:   host_info flavor %d count %d, request size %u bits %x\n", body[0], body[1], copy.size, copy.bits);
 		}
 		return host_info(buf, &copy);
+	case HOST_GET_IO_MASTER_ID:
+		return reply_port_right(buf, &copy, IO_MASTER_PORT_NAME);
 	case HOST_GET_CLOCK_SERVICE_ID:
 		// one clock port for every clock id, clock_get_time on it comes later
 		return reply_port_right(buf, &copy, CLOCK_PORT_NAME);
@@ -185,6 +196,10 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		if (kr != 0)
 			return reply_simple(buf, &copy, kr);
 		return reply_port_right(buf, &copy, name);
+	}
+	case SEMAPHORE_DESTROY_ID: { // semaphore_destroy(task, semaphore): the semaphore arrives as a descriptor
+		uint32_t name = *(const uint32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + 4);
+		return reply_simple(buf, &copy, semaphore_destroy_name(name));
 	}
 	case CLOCK_GET_TIME_ID: { // clock_get_time on the clock port: seconds and nanoseconds of uptime
 		struct timespec ts;
@@ -225,6 +240,143 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 			fprintf(stderr, "pdlinux:   task_set_special_port %d %x -> %d\n", which, name, kr);
 		return reply_simple(buf, &copy, kr);
 	}
+	case 3211: { // mach_port_get_set_status(task, set): the members as an out-of-line array of names
+		const uint32_t *body = (const uint32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
+		uint32_t names[256];
+		int n = machc_set_members(body[0], names, 256);
+		if (n < 0)
+			return reply_simple(buf, &copy, 17); // KERN_INVALID_RIGHT
+		void *mem = n ? mmap(NULL, (size_t)n * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : NULL;
+		if (mem == MAP_FAILED)
+			return reply_simple(buf, &copy, 6);
+		if (n)
+			memcpy(mem, names, (size_t)n * 4);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t count;
+			uint64_t address;
+			uint8_t deallocate, copy, pad, type;
+			uint32_t size;
+			struct ndr_record ndr;
+			uint32_t cnt;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = (MACH_MSG_TYPE_PORT_SEND_ONCE << 8) | 0x80000000u;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->count = 1;
+		r->address = (uint64_t)mem;
+		r->deallocate = 0, r->copy = 1, r->type = 1; // MACH_MSG_VIRTUAL_COPY, MACH_MSG_OOL_DESCRIPTOR
+		r->size = (uint32_t)n * 4;
+		r->ndr = ndr;
+		r->cnt = (uint32_t)n;
+		return MACH_MSG_SUCCESS;
+	}
+	case 3217: { // mach_port_get_attributes(task, name, flavor, count): the receive status, with the queued count
+		const uint32_t *body = (const uint32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
+		uint32_t name = body[0], flavor = body[1], want = body[2];
+		if (flavor != 2) // MACH_PORT_RECEIVE_STATUS; limits and the rest are not kept
+			return reply_simple(buf, &copy, 4);
+		int q = machc_peek(name);
+		if (q < 0)
+			return reply_simple(buf, &copy, 15);
+		struct {
+			struct msg_header head;
+			struct ndr_record ndr;
+			int32_t ret;
+			uint32_t cnt;
+			uint32_t info[10];
+		} *r = buf;
+		uint32_t cnt = want < 10 ? want : 10;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSG_TYPE_PORT_SEND_ONCE << 8;
+		r->head.size = (uint32_t)(sizeof(struct msg_header) + sizeof(struct ndr_record) + 8 + cnt * 4);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->ndr = ndr;
+		r->cnt = cnt;
+		r->info[3] = 5;          // mps_qlimit: MACH_PORT_QLIMIT_DEFAULT
+		r->info[4] = (uint32_t)q; // mps_msgcount
+		return MACH_MSG_SUCCESS;
+	}
+	case 3402: { // task_threads(task): out of line array of thread ports, just the calling thread, the only one whose
+		// state this process can name, which is what libobjc's cache collection compares against its own
+		uint32_t *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mem == MAP_FAILED)
+			return reply_simple(buf, &copy, 6);
+		mem[0] = thread_port;
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t count;
+			uint64_t address;
+			uint8_t deallocate, copy, disposition, type;
+			uint32_t size;
+			struct ndr_record ndr;
+			uint32_t cnt;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = (MACH_MSG_TYPE_PORT_SEND_ONCE << 8) | 0x80000000u;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->count = 1;
+		r->address = (uint64_t)mem;
+		r->deallocate = 1, r->copy = 0, r->disposition = MACH_MSG_TYPE_PORT_SEND, r->type = 2; // MACH_MSG_OOL_PORTS_DESCRIPTOR
+		r->size = 1;
+		r->ndr = ndr;
+		r->cnt = 1;
+		return MACH_MSG_SUCCESS;
+	}
+	case 204: { // host_processor_info(host, flavor): PROCESSOR_CPU_LOAD_INFO, the ticks of every cpu, out of line
+		const int32_t *body = (const int32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
+		if (body[0] != 2)
+			return reply_simple(buf, &copy, KERN_INVALID_ARGUMENT);
+		long cpus = pdlinux_cpus();
+		uint32_t *mem = mmap(NULL, (size_t)cpus * 16 + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mem == MAP_FAILED)
+			return reply_simple(buf, &copy, 6);
+		FILE *f = fopen("/proc/stat", "r");
+		char line[512];
+		long n = 0;
+		while (f && fgets(line, sizeof(line), f) && n < cpus) {
+			unsigned long long u, ni, sy, id;
+			int cpu;
+			if (sscanf(line, "cpu%d %llu %llu %llu %llu", &cpu, &u, &ni, &sy, &id) == 5) {
+				// CPU_STATE_USER, SYSTEM, IDLE, NICE, in ticks of 10 ms as Darwin counts them
+				mem[4 * n] = (uint32_t)u, mem[4 * n + 1] = (uint32_t)sy, mem[4 * n + 2] = (uint32_t)id, mem[4 * n + 3] = (uint32_t)ni;
+				n++;
+			}
+		}
+		if (f)
+			fclose(f);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t count;
+			uint64_t address;
+			uint8_t deallocate, copy, pad, type;
+			uint32_t size;
+			struct ndr_record ndr;
+			uint32_t cpu_count, info_count;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = (MACH_MSG_TYPE_PORT_SEND_ONCE << 8) | 0x80000000u;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->count = 1;
+		r->address = (uint64_t)mem;
+		r->deallocate = 1, r->copy = 1, r->type = 1; // MACH_MSG_VIRTUAL_COPY, MACH_MSG_OOL_DESCRIPTOR
+		r->size = (uint32_t)n * 16;
+		r->ndr = ndr;
+		r->cpu_count = (uint32_t)n;
+		r->info_count = (uint32_t)n * 4;
+		return MACH_MSG_SUCCESS;
+	}
+	case 3218: // mach_port_set_attributes: queue limits and the like, nothing to keep here
+	case 3229: // mach_port_set_context
+	case 3420: // task_policy_set
+		return reply_simple(buf, &copy, KERN_SUCCESS);
 	default:
 		fprintf(stderr, "pdlinux: Mach message %d to port %x not answered yet\n", copy.id, remote);
 		return reply_simple(buf, &copy, MIG_BAD_ID);

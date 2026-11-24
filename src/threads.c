@@ -207,19 +207,26 @@ static uint64_t wq_start, pthread_size = 0x2000;
 static pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wq_cond = PTHREAD_COND_INITIALIZER;
 #define WQ_FLAG_THREAD_KEVENT 0x00080000
+#define WQ_FLAG_THREAD_WORKLOOP 0x00400000
 #define WQ_MAX_EVENTS 16
 
 // a request for one worker: plain, or a kevent worker with the events it delivers
 struct request {
 	uint32_t flags;
 	int n;
+	uint64_t wl; // a workloop worker's workloop
 	struct kevent_qos_s ev[WQ_MAX_EVENTS];
 };
 static struct request pending[WQ_PENDING];
 static int npending, nparked;
 
 // this worker's pthread and stack, kept for a reuse
-static __thread uint64_t wq_self, wq_stacklow;
+static __thread uint64_t wq_self, wq_stacklow, wq_wl;
+
+uint64_t darwin_workq_current_workloop(void)
+{
+	return wq_wl;
+}
 
 void darwin_workq_register(uint64_t wqthread, uint64_t pthsize)
 {
@@ -239,15 +246,32 @@ static uint32_t wq_flags(uint64_t pp)
 	return f;
 }
 
+// libdispatch's event manager is one thread: while a worker runs as it, no second one may be started for it
+#define WQ_FLAG_MANAGER 0x00100000
+static _Atomic int manager_busy;
+static __thread int is_manager;
+
+int darwin_workq_manager_busy(void)
+{
+	return atomic_load(&manager_busy);
+}
+
 // the registers a worker enters start_wqthread with; kevent workers find their events just below the pthread
 static void wq_entry(struct entry *e, const struct request *r)
 {
 	uint64_t top = wq_self, list = 0;
 
-	if (r->n > 0) {
+	is_manager = (r->flags & WQ_FLAG_MANAGER) != 0;
+	wq_wl = r->wl;
+	if (r->n > 0 || r->wl) {
 		list = (wq_self - (uint64_t)r->n * sizeof(struct kevent_qos_s)) & ~15ull;
 		memcpy((void *)list, r->ev, (size_t)r->n * sizeof(struct kevent_qos_s));
 		top = list;
+		// a workloop worker finds the workloop id just below its event list
+		if (r->wl) {
+			*(uint64_t *)(list - 8) = r->wl;
+			top = list - 16;
+		}
 	}
 	*e = (struct entry){ wq_self, thread_port, wq_stacklow, list, r->flags, (uint64_t)r->n, (top - REDZONE) & ~15ull,
 	                     wq_start };
@@ -322,7 +346,7 @@ static int wq_submit(const struct request *r)
 // WQOPS_QUEUE_REQTHREADS(count, priority): parked workers take requests first, new ones start for the rest
 long darwin_workq_request(int count, uint64_t pp)
 {
-	struct request r = { wq_flags(pp), 0, { { 0 } } };
+	struct request r = { wq_flags(pp), 0, 0, { { 0 } } };
 
 	if (!wq_start || count < 0)
 		return count < 0 ? -EINVAL : 0;
@@ -341,39 +365,51 @@ void darwin_workq_kevent(const struct kevent_qos_s *events, int n)
 		return;
 	// an event whose priority carries the event-manager flag wakes libdispatch's manager, which keeps the timers
 	if ((uint32_t)events[0].qos & 0x02000000u)
-		r.flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | 0x00100000;
+	{
+		atomic_store(&manager_busy, 1);
+		r.flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | WQ_FLAG_MANAGER;
+	}
 	else
 		r.flags = wq_flags((uint64_t)(uint32_t)events[0].qos) | WQ_FLAG_THREAD_KEVENT;
+	r.wl = 0;
 	r.n = n > WQ_MAX_EVENTS ? WQ_MAX_EVENTS : n;
 	memcpy(r.ev, events, (size_t)r.n * sizeof(*events));
 	wq_submit(&r);
 }
 
-// WQOPS_THREAD_RETURN: park; with a new request the registers are set to re-enter start_wqthread, 1 is returned,
-// after five quiet seconds the thread ends
+// a workloop's worker, with the events that are ready on it, possibly none
+void darwin_workq_workloop(uint64_t id, const struct kevent_qos_s *events, int n, uint32_t qos)
+{
+	struct request r;
+
+	if (!wq_start)
+		return;
+	r.flags = wq_flags((uint64_t)qos) | WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP;
+	r.wl = id;
+	r.n = n > WQ_MAX_EVENTS ? WQ_MAX_EVENTS : n;
+	if (r.n)
+		memcpy(r.ev, events, (size_t)r.n * sizeof(*events));
+	wq_submit(&r);
+}
+
+// WQOPS_THREAD_RETURN: park until a new request; the registers are then set to re-enter start_wqthread and 1 is
+// returned. A parked worker stays: libpthread keeps every worker's pthread on its thread list, so its memory must too
 int darwin_workq_park(uint64_t *regs)
 {
-	struct timespec end;
 	struct request r;
-	int got = 0;
 
-	clock_gettime(CLOCK_REALTIME, &end);
-	end.tv_sec += 5;
+	if (is_manager) {
+		is_manager = 0;
+		atomic_store(&manager_busy, 0);
+		darwin_kevent_wake();
+	}
 	pthread_mutex_lock(&wq_lock);
 	nparked++;
 	while (!npending)
-		if (pthread_cond_timedwait(&wq_cond, &wq_lock, &end) != 0)
-			break;
-	if (npending) {
-		r = pending[--npending];
-		got = 1;
-	}
+		pthread_cond_wait(&wq_cond, &wq_lock);
+	r = pending[--npending];
 	nparked--;
 	pthread_mutex_unlock(&wq_lock);
-	if (!got) {
-		munmap((void *)wq_stacklow, WQ_STACK + pthread_size);
-		syscall(SYS_exit, 0);
-	}
 	r.flags |= WQ_FLAG_THREAD_REUSE;
 	struct entry e;
 	wq_entry(&e, &r);

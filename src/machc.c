@@ -73,7 +73,8 @@ static int open_socket(void)
 					syscall(SYS_exit_group, 0);
 				// the socket path goes along: the broker starts with an empty environment
 				char *argv[] = { self, "--machd", path, NULL };
-				execve(self, argv, (char *[]){ NULL });
+				char *env[2] = { getenv("PDLINUX_MACHD_TRACE") ? "PDLINUX_MACHD_TRACE=1" : NULL, NULL };
+				execve(self, argv, env);
 				syscall(SYS_exit_group, 127);
 			}
 			if (pid > 0)
@@ -112,8 +113,10 @@ static int connection(void)
 	if (conn >= 0)
 		close(conn);
 	conn = open_socket();
-	if (conn < 0)
+	if (conn < 0) {
+		fprintf(stderr, "pdlinux: cannot reach the Mach broker (errno %d)\n", errno);
 		return -1;
+	}
 	pthread_mutex_lock(&init_lock);
 	if (!task_id) {
 		uint32_t id = 0, len, args[2];
@@ -139,8 +142,11 @@ static int connection(void)
 	}
 	pthread_mutex_unlock(&init_lock);
 	uint32_t args[2] = { task_id, (uint32_t)getpid() };
-	if (call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL) != 0)
+	int attach = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL);
+	if (attach != 0) {
+		fprintf(stderr, "pdlinux: the Mach broker refused a thread of task %u (%d)\n", task_id, attach);
 		return -1;
+	}
 	conn_task = task_id;
 	return conn;
 }
@@ -168,9 +174,15 @@ static int simple(uint32_t op, const uint32_t *args, int n, uint32_t *out)
 	int fd = connection();
 	uint32_t len;
 
-	if (fd < 0)
+	if (fd < 0) {
+		fprintf(stderr, "pdlinux: Mach broker call %u: no connection (task %u)\n", op, task_id);
 		return MACHD_KERN_RESOURCE_SHORTAGE;
+	}
 	int r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len);
+	if (r < 0)
+		fprintf(stderr, "pdlinux: Mach broker call %u failed on fd %d (errno %d)\n", op, fd, errno);
+	else if (r == MACHD_KERN_RESOURCE_SHORTAGE)
+		fprintf(stderr, "pdlinux: Mach broker call %u: resource shortage\n", op);
 	return r < 0 ? MACHD_KERN_RESOURCE_SHORTAGE : r;
 }
 
@@ -250,10 +262,15 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 				d += 12;
 				continue;
 			}
-			if (type != 1)
+			if (type != 1 && type != 2)
 				return MACHD_SEND_INVALID_TYPE;
 			uint64_t addr = *(uint64_t *)d;
-			uint32_t len = *(uint32_t *)(d + 12);
+			// an out-of-line port array counts names, 4 bytes each
+			uint32_t len = *(uint32_t *)(d + 12) * (type == 2 ? 4 : 1);
+			if (type == 2)
+				for (uint32_t k = 0; k < len / 4; k++)
+					if (((uint32_t *)addr)[k] == MACHD_TASK_SELF)
+						((uint32_t *)addr)[k] = machc_task_port();
 			if (ool + len > MACHD_MAX_MSG)
 				return MACHD_SEND_NO_BUFFER;
 			if (len)
@@ -267,6 +284,15 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 	}
 	w->msg_size = size;
 	w->ool_size = ool;
+	// PDLINUX_TRACE_MSG: the printable bytes of every message sent, to see service names and keys
+	if (getenv("PDLINUX_TRACE_MSG")) {
+		char text[512];
+		size_t n = 0;
+		for (uint32_t i = 24; i < size && n < sizeof(text) - 1; i++)
+			text[n++] = (w->msg[i] >= 32 && w->msg[i] < 127) ? (char)w->msg[i] : '.';
+		text[n] = 0;
+		fprintf(stderr, "pdlinux: [%d] send id %d to %x: %s\n", (int)getpid(), h->id, h->remote, text);
+	}
 	w->sender_uid = (uint32_t)uid_out(getuid());
 	w->sender_gid = (uint32_t)gid_out(getgid());
 	uint32_t total = (uint32_t)sizeof(*w) + size + ool;
@@ -309,7 +335,7 @@ int machc_recv(uint32_t name, void *out, uint32_t max, int32_t timeout_ms, uint3
 				d += 12;
 				continue;
 			}
-			uint32_t size = *(uint32_t *)(d + 12);
+			uint32_t size = *(uint32_t *)(d + 12) * (d[11] == 2 ? 4 : 1);
 			uint64_t off = *(uint64_t *)d;
 			void *p = size ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : NULL;
 			if (p == MAP_FAILED)
@@ -435,13 +461,41 @@ int machc_alloc_set(uint32_t *name)
 	return simple(MACHD_ALLOC_SET, NULL, 0, name);
 }
 
-int machc_move_member(uint32_t member, uint32_t set)
+int machc_move_member(uint32_t member, uint32_t set, uint32_t mode)
 {
-	uint32_t a[2] = { member, set };
-	return simple(MACHD_MOVE_MEMBER, a, 2, NULL);
+	uint32_t a[3] = { member, set, mode };
+	return simple(MACHD_MOVE_MEMBER, a, 3, NULL);
 }
 
 // messages waiting on a port or set, -1 for a name the broker does not know
+// the receive rights in a port set, by name; the count, or -1
+int machc_set_members(uint32_t set, uint32_t *names, int max)
+{
+	int fd = connection();
+	uint32_t len = 0;
+
+	if (fd < 0 || call_on(fd, MACHD_SET_MEMBERS, &set, 4, NULL, 0, names, (uint32_t)max * 4, &len) != 0)
+		return -1;
+	return (int)(len / 4);
+}
+
+// the live processes as pairs of Darwin pid and Linux pid; the number of pairs, or -1
+int machc_list_pids(uint32_t *pairs, int max)
+{
+	int fd = connection();
+	uint32_t len = 0;
+
+	if (fd < 0 || call_on(fd, MACHD_LIST_PIDS, NULL, 0, NULL, 0, pairs, (uint32_t)max * 8, &len) != 0)
+		return -1;
+	return (int)(len / 8);
+}
+
+// the rights this task holds under a name, in the broker's RIGHT_ bits
+int machc_type(uint32_t name, uint32_t *rights)
+{
+	return simple(MACHD_TYPE, &name, 1, rights);
+}
+
 int machc_peek(uint32_t name)
 {
 	uint32_t n = 0;

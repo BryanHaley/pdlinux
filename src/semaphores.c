@@ -4,8 +4,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,14 +34,46 @@ static _Atomic int32_t *slot(uint32_t name)
 	return &values[i];
 }
 
+// destroyed semaphores wait here for the next one made; a lock is enough, creation is not a hot path
+static pthread_mutex_t free_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t free_slots[MAX_SEMAPHORES];
+static uint32_t nfree;
+
 int semaphore_new(int32_t value, uint32_t *name)
 {
-	uint32_t i = atomic_fetch_add(&used, 1);
+	uint32_t i;
 
-	if (i >= MAX_SEMAPHORES)
-		return KERN_RESOURCE_SHORTAGE;
+	pthread_mutex_lock(&free_lock);
+	if (nfree) {
+		i = free_slots[--nfree];
+		pthread_mutex_unlock(&free_lock);
+	} else {
+		pthread_mutex_unlock(&free_lock);
+		i = atomic_fetch_add(&used, 1);
+		if (i >= MAX_SEMAPHORES) {
+			fprintf(stderr, "pdlinux: out of semaphores, %u made and none freed\n", (unsigned)MAX_SEMAPHORES);
+			return KERN_RESOURCE_SHORTAGE;
+		}
+	}
 	atomic_store(&values[i], value);
 	*name = FIRST_NAME + (i << 8);
+	return KERN_SUCCESS;
+}
+
+int semaphore_destroy_name(uint32_t name)
+{
+	_Atomic int32_t *v = slot(name);
+
+	if (v == NULL)
+		return KERN_INVALID_ARGUMENT;
+	uint32_t i = (uint32_t)(v - values);
+	// sleepers are let go, the slot goes back to the pool
+	atomic_store(v, 0x40000000);
+	syscall(SYS_futex, (int32_t *)v, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
+	pthread_mutex_lock(&free_lock);
+	if (nfree < MAX_SEMAPHORES)
+		free_slots[nfree++] = i;
+	pthread_mutex_unlock(&free_lock);
 	return KERN_SUCCESS;
 }
 

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +26,14 @@
 #define EVFILT_TIMER (-7)
 #define EVFILT_USER (-10)
 #define EVFILT_MACHPORT (-8)
+#define EVFILT_WORKLOOP (-17)
+#define EVFILT_PROC (-5)
+#define NOTE_EXIT 0x80000000u
+
+// EVFILT_WORKLOOP fflags: a thread request for the workloop, and a thread waiting on another's dispatch_sync
+#define NOTE_WL_THREAD_REQUEST 0x01
+#define NOTE_WL_SYNC_WAIT 0x04
+#define NOTE_WL_SYNC_WAKE 0x08
 
 #define EV_ADD 0x0001
 #define EV_DELETE 0x0002
@@ -56,15 +65,43 @@
 struct knote {
 	int used, enabled, fired;
 	int kq; // 0 is the workqueue kqueue, the rest come from kqueue()
+	uint64_t wl; // on the workqueue kqueue: the workloop whose worker gets the event, 0 for any kevent worker
 	struct kevent_qos_s ev;
 	uint64_t deadline, interval; // timers, in nanoseconds on the mach_absolute_time clock
 	uint64_t fires;
+	long host_pid; // EVFILT_PROC: the watched process on the host, once the pid map has it
 };
 
 static struct knote knotes[MAX_KNOTES];
 static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kq_cond = PTHREAD_COND_INITIALIZER;
 static int engine_started;
+
+// workloops: each has at most one worker at a time; a thread request or a ready knote starts one when none runs
+#define MAX_WORKLOOPS 128
+static struct workloop {
+	uint64_t id;
+	int busy, requested;
+	uint32_t qos;
+	struct kevent_qos_s req; // the thread request, delivered to the worker as its first event
+} workloops[MAX_WORKLOOPS];
+
+static struct workloop *workloop(uint64_t id, int make)
+{
+	struct workloop *free_slot = NULL;
+
+	for (int i = 0; i < MAX_WORKLOOPS; i++) {
+		if (workloops[i].id == id)
+			return &workloops[i];
+		if (!workloops[i].id && !free_slot)
+			free_slot = &workloops[i];
+	}
+	if (!make || !free_slot)
+		return NULL;
+	memset(free_slot, 0, sizeof(*free_slot));
+	free_slot->id = id;
+	return free_slot;
+}
 
 // mach_absolute_time here is CLOCK_MONOTONIC_RAW nanoseconds, as the commpage clock is calibrated against it
 static uint64_t now_ns(void)
@@ -114,11 +151,11 @@ static void arm_timer(struct knote *k)
 	k->fires = 0;
 }
 
-static struct knote *find(int kq, const struct kevent_qos_s *e)
+static struct knote *find(int kq, uint64_t wl, const struct kevent_qos_s *e)
 {
 	for (int i = 0; i < MAX_KNOTES; i++) {
 		struct knote *k = &knotes[i];
-		if (k->used && k->kq == kq && k->ev.ident == e->ident && k->ev.filter == e->filter &&
+		if (k->used && k->kq == kq && k->wl == wl && k->ev.ident == e->ident && k->ev.filter == e->filter &&
 		    (!(e->flags & EV_UDATA_SPECIFIC) || k->ev.udata == e->udata))
 			return k;
 	}
@@ -139,10 +176,72 @@ static void user_fflags(struct knote *k, uint32_t f)
 		k->fired = 1;
 }
 
-// one change: 0 or a positive errno for an EV_ERROR event
-static int apply(int kq, const struct kevent_qos_s *e)
+// a change on a workloop itself. A thread request asks for its worker; ownership and priority updates have
+// nothing to track here. A sync wait blocks the caller until a sync wake for the same ident, or its removal
+static int apply_workloop(uint64_t wl, const struct kevent_qos_s *e)
 {
-	struct knote *k = find(kq, e);
+	if (e->fflags & NOTE_WL_THREAD_REQUEST) {
+		struct workloop *w = workloop(wl, !(e->flags & EV_DELETE));
+		if (!w)
+			return e->flags & EV_DELETE ? 0 : ENOMEM;
+		if (e->flags & EV_DELETE)
+			w->requested = 0;
+		else if (!(e->flags & EV_DISABLE)) {
+			w->requested = 1;
+			w->req = *e;
+			w->req.flags &= ~(EV_ADD | EV_ENABLE | EV_RECEIPT | 0x0200);
+			if (e->qos)
+				w->qos = e->qos;
+		}
+		pthread_cond_broadcast(&kq_cond);
+		return 0;
+	}
+	if (e->fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)) {
+		struct kevent_qos_s key = *e;
+		key.flags &= ~EV_UDATA_SPECIFIC;
+		struct knote *k = find(0, wl, &key);
+		if (e->fflags & NOTE_WL_SYNC_WAKE) {
+			if (k)
+				k->fired = 1;
+			pthread_cond_broadcast(&kq_cond);
+			return 0;
+		}
+		if (!k) {
+			for (int i = 0; i < MAX_KNOTES && !k; i++)
+				if (!knotes[i].used)
+					k = &knotes[i];
+			if (!k)
+				return ENOMEM;
+			memset(k, 0, sizeof(*k));
+			k->used = 1, k->wl = wl, k->ev = *e;
+		}
+		while (k->used && !k->fired)
+			pthread_cond_wait(&kq_cond, &kq_lock);
+		k->used = 0;
+		return 0;
+	}
+	if (e->flags & EV_DELETE) {
+		struct kevent_qos_s key = *e;
+		key.flags &= ~EV_UDATA_SPECIFIC;
+		struct knote *k = find(0, wl, &key);
+		if (k) {
+			k->used = 0;
+			pthread_cond_broadcast(&kq_cond);
+		}
+	}
+	return 0;
+}
+
+// one change: 0 or a positive errno for an EV_ERROR event
+static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
+{
+	if (e->filter == EVFILT_WORKLOOP)
+		return apply_workloop(wl, e);
+	// the kernel makes a workloop when its first event source arrives, and its events start the worker. A direct
+	// receive (MACH_RCV_MSG) belongs to a loop libdispatch is still setting up and asks for its worker itself
+	if (wl && e->filter == EVFILT_MACHPORT && !(e->fflags & 0x2) && (e->flags & EV_ADD) && !workloop(wl, 1))
+		return ENOMEM;
+	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
 	            e->filter == EVFILT_MACHPORT;
 
@@ -167,6 +266,7 @@ static int apply(int kq, const struct kevent_qos_s *e)
 		memset(k, 0, sizeof(*k));
 		k->used = 1;
 		k->kq = kq;
+		k->wl = wl;
 		k->ev = *e;
 		k->ev.fflags = 0;
 		k->enabled = 1;
@@ -175,6 +275,8 @@ static int apply(int kq, const struct kevent_qos_s *e)
 		k->ev.flags = e->flags & ~(EV_ADD | EV_RECEIPT);
 		k->ev.udata = e->udata;
 		k->ev.qos = e->qos;
+		if (e->filter == EVFILT_MACHPORT || e->filter == EVFILT_PROC)
+			k->ev.fflags = e->fflags; // the receive options, the process events wanted
 		if (e->filter == EVFILT_TIMER) {
 			k->ev.fflags = e->fflags;
 			k->ev.data = e->data;
@@ -193,16 +295,48 @@ static int apply(int kq, const struct kevent_qos_s *e)
 	return 0;
 }
 
+// EVFILT_PROC NOTE_EXIT: whether the watched process has ended. For the watcher's own child, waitid without
+// reaping answers; a leader thread that ended while others run also shows Z, so /proc answers only for the rest
+static int proc_exited(struct knote *k)
+{
+	if (k->host_pid <= 0)
+		k->host_pid = machc_pid_to_linux((long)k->ev.ident);
+	long lp = k->host_pid;
+	if (lp <= 0)
+		return 0; // not in the pid map yet: just forked
+	siginfo_t si;
+	memset(&si, 0, sizeof(si));
+	int exited;
+	if (waitid(P_PID, (id_t)lp, &si, WEXITED | WNOHANG | WNOWAIT) == 0)
+		exited = si.si_pid == lp;
+	else {
+		char path[64], st[256], *paren = NULL;
+		snprintf(path, sizeof(path), "/proc/%ld/stat", lp);
+		FILE *f = fopen(path, "r");
+		if (f) {
+			if (fgets(st, sizeof(st), f))
+				paren = strrchr(st, ')');
+			fclose(f);
+		}
+		exited = !f || (paren && (paren[2] == 'Z' || paren[2] == 'X'));
+	}
+	if (exited && getenv("PDLINUX_TRACE_PROC"))
+		fprintf(stderr, "pdlinux: [%d] exit of pid %llu (host %ld)\n", (int)getpid(), (unsigned long long)k->ev.ident, lp);
+	return exited;
+}
+
 // what is ready now; fills out, returns the count, the earliest pending timer in *next
-static int collect(int kq, struct kevent_qos_s *out, int max, uint64_t *next)
+static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint64_t *next)
 {
 	uint64_t now = now_ns();
 	int n = 0;
 
-	*next = UINT64_MAX;
 	for (int i = 0; i < MAX_KNOTES && n < max; i++) {
 		struct knote *k = &knotes[i];
-		if (!k->used || !k->enabled || k->kq != kq)
+		if (!k->used || !k->enabled || k->kq != kq || k->wl != wl || k->ev.filter == EVFILT_WORKLOOP)
+			continue;
+		// the event manager runs one worker at a time; its events wait for it to return
+		if (!wl && ((uint32_t)k->ev.qos & 0x02000000u) && darwin_workq_manager_busy())
 			continue;
 		int ready = 0;
 		int64_t data = 0;
@@ -231,6 +365,15 @@ static int collect(int kq, struct kevent_qos_s *out, int max, uint64_t *next)
 				if (soon < *next)
 					*next = soon;
 			}
+		} else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT)) {
+			if (proc_exited(k)) {
+				ready = 1;
+				data = 0;
+			} else {
+				uint64_t soon = now + 50000000ull;
+				if (soon < *next)
+					*next = soon;
+			}
 		} else if (k->ev.filter == EVFILT_READ || k->ev.filter == EVFILT_WRITE) {
 			struct pollfd p = { (int)k->ev.ident, k->ev.filter == EVFILT_READ ? POLLIN : POLLOUT, 0 };
 			if (poll(&p, 1, 0) == 1 && p.revents) {
@@ -249,6 +392,19 @@ static int collect(int kq, struct kevent_qos_s *out, int max, uint64_t *next)
 			continue;
 		out[n] = k->ev;
 		out[n].data = data;
+		out[n].flags &= ~0x0200; // EV_VANISHED asks to hear of a vanished source, an event has it only then
+		// a direct receive (MACH_RCV_MSG in fflags) is answered as too large for no buffer: the worker then receives
+		// the message itself from the port named in data, with room for the size in ext[1]
+		if (k->ev.filter == EVFILT_PROC) {
+			out[n].fflags = NOTE_EXIT;
+			k->ev.flags |= EV_ONESHOT; // a process exits once
+		}
+		if (k->ev.filter == EVFILT_MACHPORT && (k->ev.fflags & 0x2)) {
+			out[n].fflags = 0x10004004; // MACH_RCV_TOO_LARGE
+			out[n].data = (int64_t)k->ev.ident;
+			out[n].ext[0] = 0;
+			out[n].ext[1] = 65536;
+		}
 		n++;
 		if (k->ev.filter == EVFILT_USER && (k->ev.flags & EV_CLEAR))
 			k->fired = 0;
@@ -270,14 +426,37 @@ static void *engine(void *unused)
 	(void)unused;
 	pthread_mutex_lock(&kq_lock);
 	for (;;) {
-		uint64_t next;
-		int n = collect(0, batch, 16, &next);
+		uint64_t next = UINT64_MAX;
+		int n = collect(0, 0, batch, 16, &next);
 		if (n > 0) {
 			pthread_mutex_unlock(&kq_lock);
 			darwin_workq_kevent(batch, n);
 			pthread_mutex_lock(&kq_lock);
 			continue;
 		}
+		// a workloop with no worker: its ready events, or its thread request, start one
+		int started = 0;
+		for (int i = 0; i < MAX_WORKLOOPS; i++) {
+			struct workloop *w = &workloops[i];
+			if (!w->id || w->busy)
+				continue;
+			int req = w->requested;
+			if (req)
+				batch[0] = w->req;
+			n = req + collect(0, w->id, batch + req, 16 - req, &next);
+			if (n == 0)
+				continue;
+			w->busy = 1;
+			w->requested = 0;
+			uint32_t qos = n ? (uint32_t)batch[0].qos : w->qos;
+			uint64_t id = w->id;
+			pthread_mutex_unlock(&kq_lock);
+			darwin_workq_workloop(id, batch, n, qos ? qos : w->qos);
+			pthread_mutex_lock(&kq_lock);
+			started = 1;
+		}
+		if (started)
+			continue;
 		struct timespec ts;
 		if (next == UINT64_MAX)
 			next = now_ns() + 1000000000ull;
@@ -312,18 +491,17 @@ static void start_engine(void)
 }
 
 // changes in, errors out as EV_ERROR events when the caller has room for them
-long darwin_kevent_changes(const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout,
-                           unsigned flags)
+static long changes_on(uint64_t wl, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout)
 {
 	int nerr = 0;
 
 	pthread_mutex_lock(&kq_lock);
 	start_engine();
 	for (int i = 0; i < nchanges; i++) {
-		int err = apply(0, &changes[i]);
+		int err = apply(0, wl, &changes[i]);
 		if (getenv("PDLINUX_TRACE"))
-			fprintf(stderr, "pdlinux:   kevent ident %llx filter %d flags %x fflags %x data %lld qos %x -> %d\n",
-			        (unsigned long long)changes[i].ident, changes[i].filter, changes[i].flags, changes[i].fflags,
+			fprintf(stderr, "pdlinux:   kevent wl %llx ident %llx filter %d flags %x fflags %x data %lld qos %x -> %d\n",
+			        (unsigned long long)wl, (unsigned long long)changes[i].ident, changes[i].filter, changes[i].flags, changes[i].fflags,
 			        (long long)changes[i].data, changes[i].qos, err);
 		if ((err || (changes[i].flags & EV_RECEIPT)) && out && nerr < nout) {
 			out[nerr] = changes[i];
@@ -334,8 +512,51 @@ long darwin_kevent_changes(const struct kevent_qos_s *changes, int nchanges, str
 	}
 	pthread_cond_broadcast(&kq_cond);
 	pthread_mutex_unlock(&kq_lock);
-	(void)flags;
 	return nerr;
+}
+
+// a worker has returned: events held back for it may go
+void darwin_kevent_wake(void)
+{
+	pthread_mutex_lock(&kq_lock);
+	pthread_cond_broadcast(&kq_cond);
+	pthread_mutex_unlock(&kq_lock);
+}
+
+long darwin_kevent_changes(const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout,
+                           unsigned flags)
+{
+	(void)flags;
+	return changes_on(0, changes, nchanges, out, nout);
+}
+
+// a descriptor closed or replaced: its read and write knotes go, in every kqueue, as the kernel drops them
+void darwin_kevent_fd_closed(int fd)
+{
+	pthread_mutex_lock(&kq_lock);
+	for (int i = 0; i < MAX_KNOTES; i++)
+		if (knotes[i].used && knotes[i].ev.ident == (uint64_t)fd &&
+		    (knotes[i].ev.filter == EVFILT_READ || knotes[i].ev.filter == EVFILT_WRITE))
+			knotes[i].used = 0;
+	pthread_mutex_unlock(&kq_lock);
+}
+
+// kevent_id: changes on one workloop's knotes and on the workloop itself
+long darwin_kevent_id(uint64_t id, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout)
+{
+	return changes_on(id, changes, nchanges, out, nout);
+}
+
+// a workloop worker is done: what it hands back goes in as changes, and the workloop may get its next worker
+void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *changes, int nchanges)
+{
+	changes_on(id, changes, nchanges, NULL, 0);
+	pthread_mutex_lock(&kq_lock);
+	struct workloop *w = workloop(id, 0);
+	if (w)
+		w->busy = 0;
+	pthread_cond_broadcast(&kq_cond);
+	pthread_mutex_unlock(&kq_lock);
 }
 
 // kqueue(): an eventfd stands for it, so close, dup and inheritance behave; the engine keys its knotes by it
@@ -375,7 +596,7 @@ long darwin_kevent_fd(int fd, const struct kevent_qos_s *changes, int nchanges, 
 	uint64_t end = timeout_ns < 0 ? UINT64_MAX : now_ns() + (uint64_t)timeout_ns;
 	pthread_mutex_lock(&kq_lock);
 	for (int i = 0; i < nchanges; i++) {
-		int err = apply(kq, &changes[i]);
+		int err = apply(kq, 0, &changes[i]);
 		if ((err || (changes[i].flags & EV_RECEIPT)) && n < nout) {
 			out[n] = changes[i];
 			out[n].flags |= EV_ERROR;
@@ -390,7 +611,7 @@ long darwin_kevent_fd(int fd, const struct kevent_qos_s *changes, int nchanges, 
 	}
 	for (;;) {
 		uint64_t next;
-		n = collect(kq, out, nout, &next);
+		n = (next = UINT64_MAX, collect(kq, 0, out, nout, &next));
 		uint64_t now = now_ns();
 		if (n > 0 || now >= end)
 			break;
@@ -428,6 +649,8 @@ int darwin_kqueue_ready(int fd)
 			ready = k->fired;
 		else if (k->ev.filter == EVFILT_MACHPORT)
 			ready = machc_peek((uint32_t)k->ev.ident) > 0;
+		else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT))
+			ready = proc_exited(k);
 		else if (k->ev.filter == EVFILT_READ || k->ev.filter == EVFILT_WRITE) {
 			struct pollfd p = { (int)k->ev.ident, k->ev.filter == EVFILT_READ ? POLLIN : POLLOUT, 0 };
 			ready = poll(&p, 1, 0) == 1 && p.revents;

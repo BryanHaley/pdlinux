@@ -13,5 +13,7 @@ long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep);
 long darwin_statfs64(const char *path, int fd, void *out);
 
 long darwin_proc_shortinfo(long pid, long (*pid_out)(long), void *buf, size_t size);
+long darwin_proc_info(long call, long pid, long flavor, long arg, void *buf, size_t size, long (*pid_in)(long),
+                      long (*pid_out)(long));
 
 #endif

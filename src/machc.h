@@ -33,8 +33,11 @@ int machc_timer_arm(uint32_t name, uint64_t deadline, uint64_t *previous, int ca
 int machc_timer_destroy(uint32_t name);
 
 int machc_alloc_set(uint32_t *name);
-int machc_move_member(uint32_t member, uint32_t set);
+int machc_list_pids(uint32_t *pairs, int max);
+int machc_move_member(uint32_t member, uint32_t set, uint32_t mode);
 int machc_peek(uint32_t name);
+int machc_type(uint32_t name, uint32_t *rights);
+int machc_set_members(uint32_t set, uint32_t *names, int max);
 
 long machc_pid_to_darwin(long linux_pid);
 long machc_pid_to_linux(long darwin_pid);

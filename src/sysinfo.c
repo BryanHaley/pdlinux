@@ -10,7 +10,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
+#include <stdlib.h>
+
 #include "commpage.h"
+#include "machc.h"
 #include "sysinfo.h"
 
 long uid_out(long uid);
@@ -266,4 +272,260 @@ long darwin_proc_shortinfo(long pid, long (*pid_out)(long), void *buf, size_t si
 	}
 	memcpy(buf, info, 64);
 	return 64;
+}
+
+// proc_info: the process list, and what Darwin's libproc reads about one process, from /proc. Only processes the
+// broker knows are listed, so a pid here is a Darwin pid of this emulation
+struct proc_stat {
+	char comm[16], state;
+	long ppid, pgrp, tty, tpgid, nice, threads;
+	unsigned long long start, utime, stime, vsize, rss, minflt, majflt;
+};
+
+static int read_stat(long pid, struct proc_stat *p)
+{
+	char path[64], line[1024];
+	FILE *f;
+
+	memset(p, 0, sizeof(*p));
+	snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+	if (!(f = fopen(path, "r")))
+		return -ESRCH;
+	if (!fgets(line, sizeof(line), f)) {
+		fclose(f);
+		return -ESRCH;
+	}
+	fclose(f);
+	char *open = strchr(line, '('), *close = strrchr(line, ')');
+	if (!open || !close)
+		return -ESRCH;
+	size_t n = (size_t)(close - open - 1);
+	memcpy(p->comm, open + 1, n > 15 ? 15 : n);
+	long session, flags, cminflt, cutime, cstime, prio, itreal;
+	unsigned long long u1;
+	if (sscanf(close + 2, "%c %ld %ld %ld %ld %ld %ld %llu %ld %llu %llu %llu %llu %ld %ld %ld %ld %ld %ld %llu %llu %lld", &p->state,
+	           &p->ppid, &p->pgrp, &session, &p->tty, &p->tpgid, &flags, &p->minflt, &cminflt, &p->majflt, &u1, &p->utime,
+	           &p->stime, &cutime, &cstime, &prio, &p->nice, &p->threads, &itreal, &p->start, &p->vsize,
+	           (long long *)&p->rss) < 21)
+		return -ESRCH;
+	p->rss *= 4096;
+	return 0;
+}
+
+// the program a process runs as the Darwin side names it: the first argument of the loader that is no option, with
+// the root taken off
+static int program_path(long pid, char *out, size_t size)
+{
+	char path[64], cmd[4096];
+	int fd, n;
+
+	snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+	if ((fd = open(path, O_RDONLY)) < 0)
+		return -ESRCH;
+	n = (int)read(fd, cmd, sizeof(cmd) - 1);
+	close(fd);
+	if (n <= 0)
+		return -ESRCH;
+	cmd[n] = 0;
+	// the loader's options: --pid1, and after an exec --task N --argv0 NAME, then the program
+	char *arg = cmd + strlen(cmd) + 1;
+	while (arg < cmd + n && !strncmp(arg, "--", 2)) {
+		int valued = !strcmp(arg, "--task") || !strcmp(arg, "--argv0");
+		arg += strlen(arg) + 1;
+		if (valued && arg < cmd + n)
+			arg += strlen(arg) + 1;
+	}
+	if (arg >= cmd + n)
+		return -ESRCH;
+	const char *root = getenv("PDLINUX_ROOT");
+	size_t rl = root ? strlen(root) : 0;
+	if (rl && !strncmp(arg, root, rl) && (arg[rl] == '/' || arg[rl] == 0))
+		arg += rl;
+	snprintf(out, size, "%s", *arg ? arg : "/");
+	return 0;
+}
+
+// whether a host process is a program of this emulation and not its broker or a wrapper around it
+static int is_program(long pid)
+{
+	char path[64], cmd[4096];
+	int fd, n;
+
+	snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+	if ((fd = open(path, O_RDONLY)) < 0)
+		return 0;
+	n = (int)read(fd, cmd, sizeof(cmd) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	cmd[n] = 0;
+	const char *base = strrchr(cmd, '/');
+	if (strcmp(base ? base + 1 : cmd, "pdlinux") != 0)
+		return 0;
+	for (char *arg = cmd + strlen(cmd) + 1; arg < cmd + n; arg += strlen(arg) + 1)
+		if (!strcmp(arg, "--machd"))
+			return 0;
+	return 1;
+}
+
+static void fill_bsdinfo(long pid, long (*pid_out)(long), const struct proc_stat *p, uint8_t *b)
+{
+	uint32_t *w = (uint32_t *)b;
+	char path[1024], status[512];
+	FILE *f;
+
+	memset(b, 0, 136);
+	// SIDL 1, SRUN 2, SSLEEP 3, SSTOP 4, SZOMB 5
+	w[1] = p->state == 'R' ? 2 : p->state == 'T' ? 4 : p->state == 'Z' ? 5 : 3;
+	w[3] = (uint32_t)pid_out(pid);
+	w[4] = (uint32_t)pid_out(p->ppid);
+	snprintf(path, sizeof(path), "/proc/%ld/status", pid);
+	if ((f = fopen(path, "r"))) {
+		while (fgets(status, sizeof(status), f)) {
+			unsigned r, e, sv;
+			if (sscanf(status, "Uid: %u %u %u", &r, &e, &sv) == 3)
+				w[5] = (uint32_t)uid_out(e), w[7] = (uint32_t)uid_out(r), w[9] = (uint32_t)uid_out(sv);
+			if (sscanf(status, "Gid: %u %u %u", &r, &e, &sv) == 3)
+				w[6] = (uint32_t)gid_out(e), w[8] = (uint32_t)gid_out(r), w[10] = (uint32_t)gid_out(sv);
+		}
+		fclose(f);
+	}
+	const char *name = p->comm;
+	if (program_path(pid, path, sizeof(path)) == 0) {
+		const char *slash = strrchr(path, '/');
+		name = slash ? slash + 1 : path;
+	}
+	strncpy((char *)b + 48, name, 15);       // pbi_comm
+	strncpy((char *)b + 64, name, 31);       // pbi_name
+	w[24] = 0;                               // pbi_nfiles
+	w[25] = (uint32_t)p->pgrp;
+	w[27] = (uint32_t)p->tty;
+	w[28] = (uint32_t)p->tpgid;
+	w[29] = (uint32_t)(int32_t)p->nice;
+	uint64_t start_s = 0;
+	struct timespec up;
+	if (clock_gettime(CLOCK_BOOTTIME, &up) == 0) {
+		struct timespec now;
+		clock_gettime(CLOCK_REALTIME, &now);
+		start_s = (uint64_t)now.tv_sec - (uint64_t)up.tv_sec + p->start / 100;
+	}
+	memcpy(b + 120, &start_s, 8);            // pbi_start_tvsec
+}
+
+static void fill_taskinfo(long pid, const struct proc_stat *p, uint8_t *b)
+{
+	uint64_t *q = (uint64_t *)b;
+	int32_t *w = (int32_t *)(b + 48);
+	(void)pid;
+
+	memset(b, 0, 96);
+	q[0] = p->vsize;
+	q[1] = p->rss;
+	q[2] = p->utime * 10000000ull;           // clock ticks are 10 ms
+	q[3] = p->stime * 10000000ull;
+	q[4] = q[2];
+	q[5] = q[3];
+	w[0] = 1;                                // TASK_POLICY default
+	w[1] = (int32_t)(p->minflt + p->majflt);
+	w[9] = (int32_t)p->threads;
+	w[10] = p->state == 'R' ? 1 : 0;
+	w[11] = 31;
+}
+
+long darwin_proc_info(long call, long pid, long flavor, long arg, void *buf, size_t size, long (*pid_in)(long),
+                      long (*pid_out)(long))
+{
+	struct proc_stat p;
+
+	(void)arg;
+	if (call == 1) { // PROC_INFO_CALL_LISTPIDS: every live process
+		uint32_t pairs[512];
+		int n = machc_list_pids(pairs, 256);
+		if (n < 0)
+			return -EIO;
+		if (!buf) {
+			long count = 0;
+			for (int i = 0; i < n; i++)
+				count += is_program((long)pairs[2 * i + 1]) ? 4 : 0;
+			return count;
+		}
+		long out = 0;
+		for (int i = 0; i < n && (size_t)(out + 4) <= size; i++)
+			if (is_program((long)pairs[2 * i + 1])) {
+				memcpy((uint8_t *)buf + out, &pairs[2 * i], 4);
+				out += 4;
+			}
+		return out;
+	}
+	if (call != 2)
+		return -ENOTSUP;
+	long lp = pid_in(pid);
+	if (flavor == 13)
+		return darwin_proc_shortinfo(lp, pid_out, buf, size);
+	if (read_stat(lp, &p) != 0)
+		return -ESRCH;
+	switch (flavor) {
+	case 2: // PROC_PIDTASKALLINFO
+		if (size < 232)
+			return -ENOMEM;
+		fill_bsdinfo(lp, pid_out, &p, buf);
+		fill_taskinfo(lp, &p, (uint8_t *)buf + 136);
+		return 232;
+	case 3: // PROC_PIDTBSDINFO
+		if (size < 136)
+			return -ENOMEM;
+		fill_bsdinfo(lp, pid_out, &p, buf);
+		return 136;
+	case 4: // PROC_PIDTASKINFO
+		if (size < 96)
+			return -ENOMEM;
+		fill_taskinfo(lp, &p, buf);
+		return 96;
+	case 6: { // PROC_PIDLISTTHREADS: the thread ids, as the host numbers them
+		char path[64];
+		DIR *d;
+		long out = 0;
+		snprintf(path, sizeof(path), "/proc/%ld/task", lp);
+		if (!(d = opendir(path)))
+			return -ESRCH;
+		struct dirent *e;
+		while ((e = readdir(d)))
+			if (e->d_name[0] >= '0' && e->d_name[0] <= '9') {
+				uint64_t tid = strtoull(e->d_name, NULL, 10);
+				if (buf && (size_t)(out + 8) <= size)
+					memcpy((uint8_t *)buf + out, &tid, 8);
+				out += 8;
+			}
+		closedir(d);
+		return buf && (size_t)out > size ? (long)size : out;
+	}
+	case 5: { // PROC_PIDTHREADINFO: the process's times for any of its threads
+		struct proc_stat t = p;
+		if (size < 104)
+			return -ENOMEM;
+		memset(buf, 0, 104);
+		uint64_t *q = buf;
+		q[0] = t.utime * 10000000ull;
+		q[1] = t.stime * 10000000ull;
+		int32_t *w = (int32_t *)((uint8_t *)buf + 16);
+		w[1] = 1;
+		w[2] = t.state == 'R' ? 1 : 3;           // TH_STATE_RUNNING, TH_STATE_WAITING
+		w[6] = 31;
+		w[7] = 31;
+		w[8] = 63;
+		return 104;
+	}
+	case 11: { // PROC_PIDPATHINFO
+		char path[1024];
+		if (program_path(lp, path, sizeof(path)) != 0)
+			return -ESRCH;
+		size_t n = strlen(path);
+		if (n + 1 > size)
+			return -ENOMEM;
+		memcpy(buf, path, n + 1);
+		return (long)n;
+	}
+	default:
+		return -ENOTSUP;
+	}
 }

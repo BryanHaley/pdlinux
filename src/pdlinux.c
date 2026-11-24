@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "commpage.h"
+#include "console.h"
 #include "machc.h"
 #include "machd.h"
 #include "darwin_syscalls.h"
@@ -269,6 +270,16 @@ int main(int argc, char **argv, char **envp)
 		return 2;
 	}
 	// an exec from a Darwin program comes back here as: pdlinux --argv0 NAME PATH ARGS...
+	// --console ARGS: run the rest on a pseudo-terminal that becomes the Darwin side's /dev/console
+	if (argc >= 3 && !strcmp(argv[1], "--console")) {
+		char self[1024];
+		ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+		if (n <= 0)
+			return 1;
+		self[n] = 0;
+		argv[1] = self;
+		return console_main(argv + 1, envp);
+	}
 	// the Mach IPC broker is this binary too
 	if (argc >= 2 && !strcmp(argv[1], "--machd"))
 		return machd_main(argc >= 3 ? argv[2] : NULL);
