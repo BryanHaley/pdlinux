@@ -41,13 +41,19 @@ static unsigned long linux_request(uint32_t req)
 
 long pdlinux_drm_ioctl(int fd, unsigned long req, void *arg)
 {
+	static int trace = -1;
 	uint32_t r = (uint32_t)req;
 	long ret;
 
 	if (!drm_group(r) || (r & ~(D_IOC_IN | D_IOC_OUT | D_IOC_VOID | (D_IOCPARM_MASK << 16) | 0xffff)))
 		return -ENOTTY;
 	ret = syscall(SYS_ioctl, fd, linux_request(r), arg);
-	return ret == -1 ? -errno : ret;
+	ret = ret == -1 ? -errno : ret;
+	if (trace < 0)
+		trace = getenv("PDLINUX_DRM_TRACE") != NULL;
+	if (trace)
+		fprintf(stderr, "pdlinux: drm ioctl %c 0x%02x size %u -> %ld\n", (r >> 8) & 0xff, r & 0xff, (r >> 16) & D_IOCPARM_MASK, ret);
+	return ret;
 }
 
 static unsigned long sysfs_hex(const char *node, const char *file, int *ok)
