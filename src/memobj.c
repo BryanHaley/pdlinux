@@ -74,7 +74,8 @@ static int make_dmabuf(uint64_t size)
 		close(memfd);
 		return -1;
 	}
-	if ((ud = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0) {
+	// PDLINUX_NO_UDMABUF=1 acts as a host without /dev/udmabuf, for trying the fallback
+	if (getenv("PDLINUX_NO_UDMABUF") != NULL || (ud = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0) {
 		close(memfd);
 		return -1;
 	}
