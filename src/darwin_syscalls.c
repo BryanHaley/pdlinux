@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pwd.h>
 #include <stdatomic.h>
 #include <poll.h>
 #include <sys/time.h>
@@ -164,6 +165,7 @@ static long raw(long number, long a, long b, long c, long d, long e, long f)
 
 // absolute paths are looked up in the PureDarwin root first, then on the host: dyld asks for /usr/lib/libSystem.B.dylib
 static const char *pd_root;
+static char pd_root_real[4096]; // the root with its symlinks resolved, empty when it has none to resolve
 static int trace;
 
 // PDLINUX_LOG=file: diagnostics go there, a program's own terminal stays free of them
@@ -704,6 +706,19 @@ static const char *guest_path(const char *host, char *out, size_t size)
 				snprintf(out, size, "/private%s", rest);
 			return out;
 		}
+	// a file the root reaches through a link into another store path, as /usr/lib/x of a second system tree: the same
+	// file under the root is where the guest knows it
+	if (pd_root && !strncmp(tmp, "/nix/store/", 11)) {
+		const char *rest = strchr(tmp + 11, '/');
+		char cand[4096];
+		struct stat a, b;
+
+		if (rest && snprintf(cand, sizeof(cand), "%s%s", pd_root, rest) < (int)sizeof(cand) && stat(tmp, &a) == 0 &&
+		    stat(cand, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+			snprintf(out, size, "%s", rest);
+			return out;
+		}
+	}
 	snprintf(out, size, "%s%s", LINUX_VOLUME, !strcmp(tmp, "/") ? "" : tmp);
 	return out;
 }
@@ -1051,8 +1066,12 @@ static int host_exec_check(const char *target, int depth)
 	int in_root = 0;
 	size_t rl = pd_root ? strlen(pd_root) : 0;
 
+	size_t rr = strlen(pd_root_real);
+
 	if (rl && !strncmp(target, pd_root, rl) && (target[rl] == '/' || !target[rl]))
 		in_root = 1;
+	else if (rr && !strncmp(target, pd_root_real, rr) && (target[rr] == '/' || !target[rr]))
+		in_root = 1; // the root's own tree by its resolved name, such as its store path
 	else if (!strncmp(target, state(), strlen(state())))
 		in_root = 1;
 	int fd = open(target, O_RDONLY | O_CLOEXEC);
@@ -1064,14 +1083,15 @@ static int host_exec_check(const char *target, int depth)
 	uint32_t magic = n >= 4 ? *(uint32_t *)head : 0;
 	if (magic == 0xfeedfacf || magic == 0xfeedface || magic == 0xbebafeca || magic == 0xcafebabe)
 		return 0;
-	if (!in_root) {
+	int script = n >= 3 && head[0] == '#' && head[1] == '!';
+	// a script anywhere is the guest's own to run, only its interpreter decides, and that is looked up in the root
+	if (!in_root && !script) {
 		if (host_allowed(target))
 			return 0;
 		host_refused(target);
 		return -ENOENT;
 	}
-	// a script in the root: its interpreter follows the same rule
-	if (n < 3 || head[0] != '#' || head[1] != '!' || depth > 4)
+	if (!script || depth > 4)
 		return 0;
 	char *interp = head + 2;
 	while (*interp == ' ' || *interp == '\t')
@@ -1081,6 +1101,55 @@ static int host_exec_check(const char *target, int depth)
 		return 0;
 	char ibuf[2048];
 	return host_exec_check(rooted(interp, ibuf, sizeof(ibuf)), depth + 1);
+}
+
+// opening a web link: the guest has no browser, so its LaunchServices runs this stand-in, which hands http, https and
+// mailto links to the host's xdg-open with the host's environment, which the launcher passed on as PDLINUX_HOSTENV_*
+static long host_open_url(char **argv)
+{
+	static const char *const names[] = { "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+	                                     "XDG_RUNTIME_DIR", "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "BROWSER", "LANG" };
+	const char *url = argv && argv[0] && argv[1] ? argv[1] : NULL;
+	char *env[16], vars[14][1024], hostpath[2048], cand[2300];
+	int ne = 0;
+
+	if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8) && strncmp(url, "mailto:", 7)))
+		return -EINVAL;
+	hostpath[0] = 0;
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		char key[64];
+		snprintf(key, sizeof(key), "PDLINUX_HOSTENV_%s", names[i]);
+		const char *v = getenv(key);
+		if (!v)
+			continue;
+		snprintf(vars[ne], sizeof(vars[ne]), "%s=%s", names[i], v);
+		if (!strcmp(names[i], "PATH"))
+			snprintf(hostpath, sizeof(hostpath), "%s", v);
+		env[ne] = vars[ne];
+		ne++;
+	}
+	// the host user's home, not the guest's /var/root the launcher may have set
+	struct passwd *pw = getpwuid(getuid());
+	if (pw && pw->pw_dir) {
+		snprintf(vars[ne], sizeof(vars[ne]), "HOME=%s", pw->pw_dir);
+		env[ne] = vars[ne];
+		ne++;
+	}
+	env[ne] = NULL;
+	strncat(hostpath, ":/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin", sizeof(hostpath) - strlen(hostpath) - 1);
+	for (char *dir = hostpath, *next; dir; dir = next) {
+		next = strchr(dir, ':');
+		if (next)
+			*next++ = 0;
+		if (!*dir)
+			continue;
+		snprintf(cand, sizeof(cand), "%s/xdg-open", dir);
+		if (access(cand, X_OK) == 0) {
+			char *av[] = { "xdg-open", (char *)url, NULL };
+			return raw(SYS_execve, (long)cand, (long)av, (long)env, 0, 0, 0);
+		}
+	}
+	return -ENOENT;
 }
 
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there
@@ -1093,6 +1162,8 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	if (sl < 0)
 		return -ENOEXEC;
 	self[sl] = 0;
+	if (!strcmp(path, "/usr/libexec/pdlinux-open-url"))
+		return host_open_url(argv);
 	const char *target = rooted(path, buf, sizeof(buf));
 	if (access(target, X_OK) != 0)
 		return -errno;
@@ -1376,9 +1447,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 25: return uid_out(geteuid());
 	case 43: return gid_out(getegid());
 	case 47: return gid_out(getgid());
-	// setuid, setgid, seteuid, setegid: under rootless, becoming root is what the process already is
+	// setuid, setgid, seteuid, setegid: under rootless, becoming root is what the process already is, and a job that
+	// asks for another user (launchd's UserName) keeps running as it is: there is no privilege to drop
 	case 23: case 181: case 182: case 183:
-		if (rootless() && a[0] == 0)
+		if (rootless())
 			return 0;
 		return raw(number == 23 ? SYS_setuid : number == 181 ? SYS_setgid : number == 182 ? SYS_setresgid : SYS_setresuid,
 		           number >= 182 ? -1 : a[0], a[0], -1, 0, 0, 0);
@@ -1571,6 +1643,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return r;
 	}
 	case 111: case 410: return darwin_sigsuspend((uint32_t)a[0]);
+	case 330: return darwin_sigwait((const uint32_t *)a[0], (int *)a[1]);
 	case 52: return darwin_sigpending((uint32_t *)a[0]);
 	case 53: return darwin_sigaltstack((const void *)a[0], (void *)a[1]);
 	case 328: // __pthread_kill(thread port, sig)
@@ -1701,6 +1774,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 137: return raw(SYS_rmdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
 	case 147: return raw(SYS_setsid, 0, 0, 0, 0, 0, 0);
 	case 36: sync(); return 0;
+	case 243: case 80: // initgroups, setgroups: the groups of the process stay as they are rootless
+		if (rootless())
+			return 0;
+		return -EPERM;
 	case 50: return 0; // setlogin: the login name is the user's here
 	case 322: return 0; // iopolicysys: I/O priorities are a hint
 	// readv and writev: Darwin's iovec matches
@@ -2243,6 +2320,8 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
 void darwin_syscalls_start(void)
 {
 	pd_root = getenv("PDLINUX_ROOT");
+	if (!pd_root || !realpath(pd_root, pd_root_real) || !strcmp(pd_root, pd_root_real))
+		pd_root_real[0] = 0;
 	trace = getenv("PDLINUX_TRACE") != NULL;
 	// PDLINUX_TRACE_ONLY=name: trace just the programs whose command line has it
 	if (!trace && getenv("PDLINUX_TRACE_ONLY")) {

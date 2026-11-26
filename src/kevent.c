@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -64,7 +66,8 @@
 
 #define KEVENT_FLAG_ERROR_EVENTS 0x02
 
-#define MAX_KNOTES 1024
+#define KNOTE_CHUNK 1024
+#define MAX_CHUNKS 256
 
 struct knote {
 	int used, enabled, fired;
@@ -75,9 +78,38 @@ struct knote {
 	uint64_t fires;
 	uint64_t sigseen; // EVFILT_SIGNAL: arrivals already reported
 	long host_pid; // EVFILT_PROC: the watched process on the host, once the pid map has it
+	int wd; // EVFILT_VNODE: the inotify watch, -1 when there is none
+	uint32_t vnfired; // EVFILT_VNODE: NOTE_* bits seen since the last report
 };
 
-static struct knote knotes[MAX_KNOTES];
+// the table grows by chunks that never move, so a pointer held across a wait stays good
+static struct knote *knote_chunks[MAX_CHUNKS];
+static int nchunks;
+#define NKNOTES (nchunks * KNOTE_CHUNK)
+#define KN(i) knote_chunks[(i) / KNOTE_CHUNK][(i) % KNOTE_CHUNK]
+
+static void vn_release(struct knote *k);
+
+static void knote_free(struct knote *k)
+{
+	if (k->ev.filter == EVFILT_VNODE)
+		vn_release(k);
+	k->used = 0;
+}
+
+// a free knote, the table growing when it is full
+static struct knote *knote_alloc(void)
+{
+	for (int i = 0; i < NKNOTES; i++)
+		if (!KN(i).used)
+			return &KN(i);
+	if (nchunks == MAX_CHUNKS)
+		return NULL;
+	knote_chunks[nchunks] = calloc(KNOTE_CHUNK, sizeof(struct knote));
+	if (!knote_chunks[nchunks])
+		return NULL;
+	return &knote_chunks[nchunks++][0];
+}
 static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kq_cond = PTHREAD_COND_INITIALIZER;
 static int engine_started;
@@ -159,13 +191,95 @@ static void arm_timer(struct knote *k)
 
 static struct knote *find(int kq, uint64_t wl, const struct kevent_qos_s *e)
 {
-	for (int i = 0; i < MAX_KNOTES; i++) {
-		struct knote *k = &knotes[i];
+	for (int i = 0; i < NKNOTES; i++) {
+		struct knote *k = &KN(i);
 		if (k->used && k->kq == kq && k->wl == wl && k->ev.ident == e->ident && k->ev.filter == e->filter &&
 		    (!(e->flags & EV_UDATA_SPECIFIC) || k->ev.udata == e->udata))
 			return k;
 	}
 	return NULL;
+}
+
+// EVFILT_VNODE on inotify: one instance for the process, a watch per file or directory, the events folded into NOTE_*
+#define NOTE_DELETE 0x01
+#define NOTE_WRITE 0x02
+#define NOTE_EXTEND 0x04
+#define NOTE_ATTRIB 0x08
+#define NOTE_LINK 0x10
+#define NOTE_RENAME 0x20
+#define NOTE_REVOKE 0x40
+
+static int vn_ifd = -1;
+
+static void vn_watch(struct knote *k)
+{
+	char link[64], path[4096];
+
+	if (vn_ifd < 0)
+		vn_ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (vn_ifd < 0)
+		return;
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)k->ev.ident);
+	ssize_t n = readlink(link, path, sizeof(path) - 1);
+	if (n <= 0)
+		return;
+	path[n] = 0;
+	k->wd = inotify_add_watch(vn_ifd, path, IN_MODIFY | IN_ATTRIB | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+	                                           IN_DELETE_SELF | IN_MOVE_SELF | IN_MASK_ADD);
+}
+
+// the watch goes with its last knote
+static void vn_release(struct knote *k)
+{
+	int wd = k->wd;
+
+	k->wd = -1;
+	if (wd < 0 || vn_ifd < 0)
+		return;
+	for (int i = 0; i < NKNOTES; i++)
+		if (&KN(i) != k && KN(i).used && KN(i).ev.filter == EVFILT_VNODE && KN(i).wd == wd)
+			return;
+	inotify_rm_watch(vn_ifd, wd);
+}
+
+// what has happened to the watched files, folded into each knote's wanted bits
+static void vn_drain(void)
+{
+	char buf[4096] __attribute__((aligned(8)));
+
+	if (vn_ifd < 0)
+		return;
+	for (;;) {
+		ssize_t n = read(vn_ifd, buf, sizeof(buf));
+		if (n <= 0)
+			return;
+		for (char *p = buf; p < buf + n;) {
+			struct inotify_event *ev = (struct inotify_event *)p;
+			uint32_t note = 0;
+			p += sizeof(*ev) + ev->len;
+			if (ev->mask & IN_DELETE_SELF)
+				note |= NOTE_DELETE;
+			if (ev->mask & IN_MODIFY)
+				note |= NOTE_WRITE | NOTE_EXTEND;
+			if (ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+				note |= NOTE_WRITE; // a directory's entries changed
+			if (ev->mask & IN_ATTRIB)
+				note |= NOTE_ATTRIB;
+			if (ev->mask & IN_MOVE_SELF)
+				note |= NOTE_RENAME;
+			if (ev->mask & IN_UNMOUNT)
+				note |= NOTE_REVOKE;
+			for (int i = 0; i < NKNOTES; i++)
+				if (KN(i).used && KN(i).ev.filter == EVFILT_VNODE && KN(i).wd == ev->wd) {
+					uint32_t got = note;
+					struct stat st;
+					// unlinking a file open here only changes its link count, and the kernel reports a delete then
+					if ((ev->mask & IN_ATTRIB) && fstat((int)KN(i).ev.ident, &st) == 0 && st.st_nlink == 0)
+						got |= NOTE_DELETE;
+					KN(i).vnfired |= got & KN(i).ev.fflags;
+				}
+		}
+	}
 }
 
 static void user_fflags(struct knote *k, uint32_t f)
@@ -213,9 +327,7 @@ static int apply_workloop(uint64_t wl, const struct kevent_qos_s *e)
 			return 0;
 		}
 		if (!k) {
-			for (int i = 0; i < MAX_KNOTES && !k; i++)
-				if (!knotes[i].used)
-					k = &knotes[i];
+			k = knote_alloc();
 			if (!k)
 				return ENOMEM;
 			memset(k, 0, sizeof(*k));
@@ -231,7 +343,7 @@ static int apply_workloop(uint64_t wl, const struct kevent_qos_s *e)
 		key.flags &= ~EV_UDATA_SPECIFIC;
 		struct knote *k = find(0, wl, &key);
 		if (k) {
-			k->used = 0;
+			knote_free(k);
 			pthread_cond_broadcast(&kq_cond);
 		}
 	}
@@ -243,9 +355,6 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 {
 	if (e->filter == EVFILT_WORKLOOP)
 		return apply_workloop(wl, e);
-	// file watches never fire here and an app may hold thousands: they are accepted and not kept
-	if (e->filter == EVFILT_VNODE && kq != 0)
-		return 0;
 	// the kernel makes a workloop when its first event source arrives, and its events start the worker. A direct
 	// receive (MACH_RCV_MSG) comes from a loop libdispatch is still setting up: the worker waits a moment
 	if (wl && (e->flags & EV_ADD)) {
@@ -258,7 +367,7 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	}
 	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
-	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL;
+	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL || e->filter == EVFILT_VNODE;
 
 	// the workqueue kqueue refuses what it cannot deliver, as libdispatch expects; a kqueue() kqueue keeps the
 	// registration (signals, processes, files, Mach ports) and it simply never fires yet
@@ -267,15 +376,13 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	if (e->flags & EV_DELETE) {
 		if (!k)
 			return ENOENT;
-		k->used = 0;
+		knote_free(k);
 		return 0;
 	}
 	if (!k && !(e->flags & EV_ADD))
 		return ENOENT;
 	if (!k) {
-		for (int i = 0; i < MAX_KNOTES && !k; i++)
-			if (!knotes[i].used)
-				k = &knotes[i];
+		k = knote_alloc();
 		if (!k)
 			return ENOMEM;
 		memset(k, 0, sizeof(*k));
@@ -285,6 +392,7 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 		k->ev = *e;
 		k->ev.fflags = 0;
 		k->enabled = 1;
+		k->wd = -1;
 		if (e->filter == EVFILT_SIGNAL) {
 			darwin_signal_observe((int)e->ident);
 			k->sigseen = darwin_signal_count((int)e->ident);
@@ -294,8 +402,10 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 		k->ev.flags = e->flags & ~(EV_ADD | EV_RECEIPT);
 		k->ev.udata = e->udata;
 		k->ev.qos = e->qos;
-		if (e->filter == EVFILT_MACHPORT || e->filter == EVFILT_PROC)
+		if (e->filter == EVFILT_MACHPORT || e->filter == EVFILT_PROC || e->filter == EVFILT_VNODE)
 			k->ev.fflags = e->fflags; // the receive options, the process events wanted
+		if (e->filter == EVFILT_VNODE)
+			vn_watch(k);
 		if (e->filter == EVFILT_TIMER) {
 			k->ev.fflags = e->fflags;
 			k->ev.data = e->data;
@@ -350,8 +460,9 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 	uint64_t now = now_ns();
 	int n = 0;
 
-	for (int i = 0; i < MAX_KNOTES && n < max; i++) {
-		struct knote *k = &knotes[i];
+	vn_drain();
+	for (int i = 0; i < NKNOTES && n < max; i++) {
+		struct knote *k = &KN(i);
 		if (!k->used || !k->enabled || k->kq != kq || k->wl != wl || k->ev.filter == EVFILT_WORKLOOP)
 			continue;
 		// the event manager runs one worker at a time; its events wait for it to return
@@ -395,6 +506,15 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 				if (soon < *next)
 					*next = soon;
 			}
+		} else if (k->ev.filter == EVFILT_VNODE) {
+			if (k->vnfired) {
+				ready = 1;
+				data = 0;
+			} else if (k->wd >= 0) {
+				uint64_t soon = now + 50000000ull;
+				if (soon < *next)
+					*next = soon;
+			}
 		} else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT)) {
 			if (proc_exited(k)) {
 				ready = 1;
@@ -425,6 +545,10 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 		out[n].flags &= ~0x0200; // EV_VANISHED asks to hear of a vanished source, an event has it only then
 		// a direct receive (MACH_RCV_MSG in fflags) is answered as too large for no buffer: the worker then receives
 		// the message itself from the port named in data, with room for the size in ext[1]
+		if (k->ev.filter == EVFILT_VNODE) {
+			out[n].fflags = k->vnfired;
+			k->vnfired = 0;
+		}
 		if (k->ev.filter == EVFILT_PROC) {
 			out[n].fflags = NOTE_EXIT;
 			k->ev.flags |= EV_ONESHOT; // a process exits once
@@ -439,7 +563,7 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 		if (k->ev.filter == EVFILT_USER && (k->ev.flags & EV_CLEAR))
 			k->fired = 0;
 		if (k->ev.flags & EV_ONESHOT)
-			k->used = 0;
+			knote_free(k);
 		else if (k->ev.flags & EV_DISPATCH)
 			k->enabled = 0;
 		else if (k->ev.filter == EVFILT_TIMER && !k->interval)
@@ -596,15 +720,15 @@ static int next_kq = 1;
 void darwin_kevent_fd_closed(int fd)
 {
 	pthread_mutex_lock(&kq_lock);
-	for (int i = 0; i < MAX_KNOTES; i++)
-		if (knotes[i].used && knotes[i].ev.ident == (uint64_t)fd &&
-		    (knotes[i].ev.filter == EVFILT_READ || knotes[i].ev.filter == EVFILT_WRITE))
-			knotes[i].used = 0;
+	for (int i = 0; i < NKNOTES; i++)
+		if (KN(i).used && KN(i).ev.ident == (uint64_t)fd &&
+		    (KN(i).ev.filter == EVFILT_READ || KN(i).ev.filter == EVFILT_WRITE || KN(i).ev.filter == EVFILT_VNODE))
+			knote_free(&KN(i));
 	// a closed kqueue descriptor is no kqueue any more: its number is the next socket's and poll must not skip it
 	if (fd >= 0 && fd < MAX_KQ_FD && kq_of_fd[fd]) {
-		for (int i = 0; i < MAX_KNOTES; i++)
-			if (knotes[i].used && knotes[i].kq == kq_of_fd[fd])
-				knotes[i].used = 0;
+		for (int i = 0; i < NKNOTES; i++)
+			if (KN(i).used && KN(i).kq == kq_of_fd[fd])
+				knote_free(&KN(i));
 		kq_of_fd[fd] = 0;
 	}
 	pthread_mutex_unlock(&kq_lock);
@@ -622,9 +746,9 @@ long darwin_kqueue(void)
 	}
 	pthread_mutex_lock(&kq_lock);
 	// a reused descriptor number starts a fresh kqueue: the old knotes go
-	for (int i = 0; i < MAX_KNOTES; i++)
-		if (knotes[i].used && knotes[i].kq && knotes[i].kq == kq_of_fd[fd])
-			knotes[i].used = 0;
+	for (int i = 0; i < NKNOTES; i++)
+		if (KN(i).used && KN(i).kq && KN(i).kq == kq_of_fd[fd])
+			knote_free(&KN(i));
 	kq_of_fd[fd] = next_kq++;
 	pthread_mutex_unlock(&kq_lock);
 	return fd;
@@ -685,8 +809,9 @@ int darwin_kqueue_ready(int fd)
 	int kq = kq_of_fd[fd];
 	uint64_t now = now_ns();
 	pthread_mutex_lock(&kq_lock);
-	for (int i = 0; i < MAX_KNOTES && !ready; i++) {
-		struct knote *k = &knotes[i];
+	vn_drain();
+	for (int i = 0; i < NKNOTES && !ready; i++) {
+		struct knote *k = &KN(i);
 		if (!k->used || !k->enabled || k->kq != kq)
 			continue;
 		if (k->ev.filter == EVFILT_TIMER)
@@ -695,6 +820,8 @@ int darwin_kqueue_ready(int fd)
 			ready = k->fired;
 		else if (k->ev.filter == EVFILT_MACHPORT)
 			ready = machc_peek((uint32_t)k->ev.ident) > 0;
+		else if (k->ev.filter == EVFILT_VNODE)
+			ready = k->vnfired != 0;
 		else if (k->ev.filter == EVFILT_SIGNAL)
 			ready = darwin_signal_count((int)k->ev.ident) > k->sigseen;
 		else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT))
@@ -715,6 +842,10 @@ void darwin_kevent_after_fork(void)
 	pthread_mutex_init(&kq_lock, NULL);
 	pthread_cond_init(&kq_cond, NULL);
 	engine_started = 0;
-	memset(knotes, 0, sizeof(knotes));
+	for (int i = 0; i < nchunks; i++)
+		memset(knote_chunks[i], 0, KNOTE_CHUNK * sizeof(struct knote));
+	if (vn_ifd >= 0)
+		close(vn_ifd); // the inherited one is the parent's instance
+	vn_ifd = -1;
 	memset(kq_of_fd, 0, sizeof(kq_of_fd));
 }

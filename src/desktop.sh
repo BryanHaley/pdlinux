@@ -35,6 +35,10 @@ setsid=$(command -v setsid) || { echo "$(basename "$0"): setsid not found" >&2; 
 guestenv() { # root, then the extra NAME=value pairs
 	local keep=() v
 	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
+	# the host's own session for the one thing that must reach it, opening web links in its browser
+	for v in PATH DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE BROWSER LANG; do
+		[ -z "${!v:-}" ] || keep+=("PDLINUX_HOSTENV_$v=${!v}")
+	done
 	# a host X display only where there is no Wayland one
 	[ -n "${WAYLAND_DISPLAY:-}" ] || { [ -z "${DISPLAY:-}" ] || keep+=("DISPLAY=$DISPLAY"); x=${XAUTHORITY:-$HOME/.Xauthority}; [ ! -r "$x" ] || keep+=("XAUTHORITY=/Volumes/Linux$(realpath "$x")"); }
 	env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \

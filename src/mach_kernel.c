@@ -480,7 +480,10 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 	case 3218: // mach_port_set_attributes: queue limits and the like, nothing to keep here
 	case 3229: // mach_port_set_context
 	case 3420: // task_policy_set
+	case 414: // host_set_exception_ports: no host-wide exception handling to feed
 		return reply_simple(buf, &copy, KERN_SUCCESS);
+	case 412: // host_get_special_port: this host keeps no special ports for callers
+		return reply_simple(buf, &copy, KERN_FAILURE);
 	default:
 		pd_log("pdlinux: Mach message %d to port %x not answered yet\n", copy.id, remote);
 		return reply_simple(buf, &copy, MIG_BAD_ID);

@@ -230,6 +230,22 @@ long darwin_sigsuspend(uint32_t mask)
 	return syscall(SYS_rt_sigsuspend, &m, 8) == -1 ? -errno : 0;
 }
 
+// __sigwait(set, &sig): waits for one of the set's signals to be pending, takes it and answers its Darwin number
+long darwin_sigwait(const uint32_t *set, int *sig)
+{
+	uint64_t m = mask_to_linux(set ? *set : 0);
+
+	init_tables();
+	if (!m)
+		return -EINVAL;
+	long r = syscall(SYS_rt_sigtimedwait, &m, NULL, NULL, 8);
+	if (r < 0)
+		return -errno;
+	if (sig)
+		*sig = r > 0 && r < 65 ? to_darwin[r] : (int)r;
+	return 0;
+}
+
 long darwin_sigpending(uint32_t *set)
 {
 	uint64_t m;
