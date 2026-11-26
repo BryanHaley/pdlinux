@@ -4,26 +4,29 @@
 #
 # desktop.sh start ROOT   boot ROOT (a system tree with the desktop packages) and show the desktop
 # desktop.sh stop         end what start began
-# desktop.sh run APP...   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator
+# desktop.sh run APP [ARG...]   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator, or an absolute path
 #
 # PDLINUX     the loader binary, default ./pdlinux next to this script's build
 # PD_RUN      a private directory for sockets, state and logs, default /tmp/pdlinux-desktop-$UID
-# PD_SWAY     a sway binary for a headless compositor; leave unset to use the WAYLAND_DISPLAY already running
+# PD_SWAY     a sway binary to start as the compositor; leave unset to use the WAYLAND_DISPLAY already running
+# PD_BACKEND  the compositor's backend: headless (default) or x11, a window on the X display in DISPLAY
 # PD_SIZE     the headless output size, default 1280x800
 
 set -u
 run=${PD_RUN:-/tmp/pdlinux-desktop-$(id -u)}
 loader=${PDLINUX:-$(dirname "$0")/pdlinux}
 size=${PD_SIZE:-1280x800}
+backend=${PD_BACKEND:-headless}
 pids=$run/pids
 
 apps="System/Library/CoreServices/MenuBar.app/Contents/MacOS/MenuBar
 System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
 System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
 
-launch() { # root app
-	PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1} \
-		setsid "$loader" "$1/$2" >> "$run/$(basename "$2").log" 2>&1 &
+launch() { # root app, a path under root or an absolute one
+	case $2 in /*) app=$2;; *) app=$1/$2;; esac
+	PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run WAYLAND_DISPLAY=$(cat $run/display) \
+		setsid "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
 	echo $! >> $pids
 }
 
@@ -37,7 +40,13 @@ stop() {
 			p=${e#/proc/}; kill -9 "${p%/environ}" 2>/dev/null
 		fi
 	done 2>/dev/null
-	rm -f $pids /dev/shm/pdlinux.$(id -u).*
+	# the Mach broker is a daemon of its own with an empty environment: it is named by its socket
+	for c in /proc/[0-9]*/cmdline; do
+		if tr '\0' ' ' < "$c" 2>/dev/null | grep -qx ".*pdlinux --machd $run/pdlinux-machd.sock "; then
+			p=${c#/proc/}; kill -9 "${p%/cmdline}" 2>/dev/null
+		fi
+	done 2>/dev/null
+	rm -f $pids $run/display /dev/shm/pdlinux.$(id -u).*
 }
 
 case ${1:-} in
@@ -48,13 +57,20 @@ start)
 	stop
 	rm -f /dev/shm/pdlinux.$(id -u).*
 	if [ -n "${PD_SWAY:-}" ]; then
-		printf 'output HEADLESS-1 resolution %s\ndefault_border none\nfor_window [shell="xdg_shell"] floating enable\n' "$size" > $run/sway.conf
-		XDG_RUNTIME_DIR=$run WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+		rm -f $run/wayland-[0-9]*
+		printf 'output * resolution %s\ndefault_border none\nfor_window [shell="xdg_shell"] floating enable\n' "$size" > $run/sway.conf
+		XDG_RUNTIME_DIR=$run WLR_BACKENDS=$backend WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
 			setsid "$PD_SWAY" -c $run/sway.conf > $run/sway.log 2>&1 &
 		echo $! >> $pids
-		for i in $(seq 50); do [ -S $run/wayland-1 ] && break; sleep 0.2; done
-		export WAYLAND_DISPLAY=wayland-1
+		for i in $(seq 50); do ls $run/wayland-[0-9] > /dev/null 2>&1 && break; sleep 0.2; done
+		export WAYLAND_DISPLAY=$(cd $run && ls wayland-[0-9] | head -1)
+	elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ ! -S "$run/$WAYLAND_DISPLAY" ]; then
+		# the session's own compositor: its socket, seen from the private run directory
+		case $WAYLAND_DISPLAY in /*) sock=$WAYLAND_DISPLAY;; *) sock=${XDG_RUNTIME_DIR:?no XDG_RUNTIME_DIR}/$WAYLAND_DISPLAY;; esac
+		ln -sf "$sock" "$run/$(basename "$WAYLAND_DISPLAY")"
+		export WAYLAND_DISPLAY=$(basename "$WAYLAND_DISPLAY")
 	fi
+	echo "${WAYLAND_DISPLAY:-wayland-0}" > $run/display
 	PDLINUX_ROOTLESS=1 PATH=/bin:/usr/bin PDLINUX_ROOT=$root XDG_RUNTIME_DIR=$run \
 		setsid "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
 	echo $! >> $pids
@@ -63,12 +79,12 @@ start)
 		launch "$root" "$a"
 		sleep 3
 	done
-	echo "desktop.sh: up, logs in $run, WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}"
+	echo "desktop.sh: up, logs in $run, WAYLAND_DISPLAY=$(cat $run/display)"
 	;;
 run)
 	root=${PD_ROOT:?set PD_ROOT to the tree given to start}
 	shift
-	for a in "$@"; do launch "$root" "$a"; done
+	launch "$root" "$@"
 	;;
 stop)
 	stop

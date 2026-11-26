@@ -20,6 +20,8 @@ long gid_out(long gid);
 #define D_AF_UNIX 1
 #define D_AF_INET 2
 #define D_AF_INET6 30
+#define D_PF_SYSTEM 32
+#define D_SYSPROTO_EVENT 1
 #define D_SOL_SOCKET 0xffff
 
 static long sys(long n, long a, long b, long c, long d, long e, long f)
@@ -102,6 +104,10 @@ static void addr_out(const struct sockaddr_storage *l, socklen_t llen, uint8_t *
 
 long darwin_socket(int domain, int type, int proto)
 {
+	// the kernel event socket (network interface and address changes): Linux has no such events to report,
+	// an unconnected datagram socket stands in that never becomes readable
+	if (domain == D_PF_SYSTEM && proto == D_SYSPROTO_EVENT)
+		return sys(SYS_socket, AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, 0, 0, 0);
 	int fam = family_in(domain);
 
 	if (fam < 0 || fam == AF_UNSPEC)

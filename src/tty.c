@@ -135,6 +135,7 @@ static long sys(long n, long a, long b, long c)
 #define D_TIOCPTYGNAME 0x40807453u
 #define D_FIONREAD 0x4004667fu
 #define D_FIONBIO 0x8004667eu
+#define D_SIOCSKEVFILT 0x800c6502u // the kernel event socket's filter
 #define D_FIOCLEX 0x20006601u
 #define D_FIONCLEX 0x20006602u
 
@@ -195,6 +196,7 @@ long darwin_ioctl(int fd, unsigned long req, void *arg, long (*pid_in)(long), lo
 	}
 	case D_FIONREAD: return sys(SYS_ioctl, fd, FIONREAD, (long)arg);
 	case D_FIONBIO: return sys(SYS_ioctl, fd, FIONBIO, (long)arg);
+	case D_SIOCSKEVFILT: return 0;
 	case D_FIOCLEX: return sys(SYS_fcntl, fd, 2, 1); // F_SETFD, FD_CLOEXEC
 	case D_FIONCLEX: return sys(SYS_fcntl, fd, 2, 0);
 	}

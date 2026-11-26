@@ -25,6 +25,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "attrlist.h"
 #include "darwin_syscalls.h"
 #include "mach_kernel.h"
 #include "semaphores.h"
@@ -93,6 +94,7 @@ static long darwin_errno(long linux_errno)
 	case EDQUOT: return 69;
 	case ESTALE: return 70;
 	case ENOLCK: return 77;
+	case ENODATA: return 93; // ENOATTR
 	case ENOSYS: return 78;
 	case EOVERFLOW: return 84;
 	case ECANCELED: return 89;
@@ -100,6 +102,10 @@ static long darwin_errno(long linux_errno)
 	default: return linux_errno <= 34 ? linux_errno : 78;
 	}
 }
+
+static const char *rooted(const char *path, char *buf, size_t size);
+
+static long darwin_xattr(long number, long *a, char *buf, size_t size);
 
 // Darwin open flags to Linux: the access mode and O_NONBLOCK, O_APPEND agree, the rest move
 static int linux_open_flags(long f)
@@ -563,6 +569,7 @@ static long dirfd(long fd)
 	return (int)fd == -2 ? AT_FDCWD : (int)fd;
 }
 
+static const char *rooted(const char *path, char *buf, size_t size);
 // where /var and /private live: the PureDarwin root is read-only, a program's run-time state needs to be written
 static char state_dir[1024];
 
@@ -620,6 +627,85 @@ static const char *rooted(const char *path, char *buf, size_t size)
 	return faccessat(AT_FDCWD, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 ? buf : path;
 }
 
+// a path relative to a directory descriptor opened on the PureDarwin root or below it: the lookup has to go
+// through the same mapping as an absolute path, so it is made absolute and rooted
+static const char *rooted_at(long fd, const char *path, char *buf, size_t size, long *fdout)
+{
+	*fdout = dirfd(fd);
+	if (!path || path[0] == '/' || *fdout == AT_FDCWD || !pd_root)
+		return rooted(path, buf, size);
+	char link[48], target[2048], guest[4096];
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)*fdout);
+	ssize_t n = readlink(link, target, sizeof(target) - 1);
+	size_t rl = strlen(pd_root);
+	if (n <= 0)
+		return path;
+	target[n] = 0;
+	if (strncmp(target, pd_root, rl) != 0 || (target[rl] != 0 && target[rl] != '/'))
+		return path;
+	snprintf(guest, sizeof(guest), "%s/%s", target + rl, path);
+	*fdout = AT_FDCWD;
+	return rooted(guest, buf, size);
+}
+
+// extended attributes: Darwin names are plain, Linux wants a namespace, so they live under "user."
+static long darwin_xattr(long number, long *a, char *buf, size_t size)
+{
+	int by_fd = number & 1; // the f* forms are the odd numbers: 235 fgetxattr, 237, 239, 241
+	char name[300];
+	long options;
+
+	if (number == 234 || number == 235 || number == 236 || number == 237)
+		options = a[5];
+	else
+		options = number == 238 || number == 239 ? a[2] : a[3];
+	const char *path = by_fd ? NULL : rooted((const char *)a[0], buf, size);
+	int follow = !(options & 1);
+
+	if (number >= 234 && number <= 239) {
+		snprintf(name, sizeof(name), "user.%s", (const char *)a[1]);
+		switch (number) {
+		case 234: case 235:
+			return by_fd ? raw(SYS_fgetxattr, a[0], (long)name, a[2], a[3], 0, 0)
+			             : raw(follow ? SYS_getxattr : SYS_lgetxattr, (long)path, (long)name, a[2], a[3], 0, 0);
+		case 236: case 237: {
+			long flags = (options & 2 ? 1 : 0) | (options & 4 ? 2 : 0);
+			return by_fd ? raw(SYS_fsetxattr, a[0], (long)name, a[2], a[3], flags, 0)
+			             : raw(follow ? SYS_setxattr : SYS_lsetxattr, (long)path, (long)name, a[2], a[3], flags, 0);
+		}
+		default:
+			return by_fd ? raw(SYS_fremovexattr, a[0], (long)name, 0, 0, 0, 0)
+			             : raw(follow ? SYS_removexattr : SYS_lremovexattr, (long)path, (long)name, 0, 0, 0, 0);
+		}
+	}
+	// listxattr: only the names under "user.", without it. The list is rebuilt in a buffer of the full size
+	long n = by_fd ? raw(SYS_flistxattr, a[0], 0, 0, 0, 0, 0)
+	               : raw(follow ? SYS_listxattr : SYS_llistxattr, (long)path, 0, 0, 0, 0, 0);
+	if (n <= 0)
+		return n;
+	char *all = malloc(n);
+	if (!all)
+		return -ENOMEM;
+	n = by_fd ? raw(SYS_flistxattr, a[0], (long)all, n, 0, 0, 0)
+	          : raw(follow ? SYS_listxattr : SYS_llistxattr, (long)path, (long)all, n, 0, 0, 0);
+	long out = 0;
+	for (long i = 0; i < n; i += strlen(all + i) + 1) {
+		if (strncmp(all + i, "user.", 5) != 0)
+			continue;
+		size_t len = strlen(all + i + 5) + 1;
+		if (a[1] && out + (long)len <= a[2])
+			memcpy((char *)a[1] + out, all + i + 5, len);
+		else if (a[1]) {
+			free(all);
+			return -ERANGE;
+		}
+		out += len;
+	}
+	free(all);
+	return out;
+}
+
+
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there
 static long darwin_execve(const char *path, char **argv, char **envp)
 {
@@ -647,8 +733,32 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	nargv[5] = (char *)target;
 	for (int k = 1; k < argc; k++)
 		nargv[5 + k] = argv[k];
-	long r = raw(SYS_execve, (long)self, (long)nargv, (long)envp, 0, 0, 0);
+	// what the loader itself needs stays in the environment, whatever the program passes on
+	static const char *const keep[] = { "PDLINUX_ROOT", "PDLINUX_ROOTLESS", "XDG_RUNTIME_DIR" };
+	int envc = 0;
+	while (envp && envp[envc])
+		envc++;
+	char **nenv = calloc((size_t)envc + 4, sizeof(char *));
+	int ne = 0;
+	for (int k = 0; k < envc; k++)
+		nenv[ne++] = envp[k];
+	for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++) {
+		size_t kl = strlen(keep[k]);
+		int have = 0;
+		for (int j = 0; j < envc; j++)
+			if (strncmp(envp[j], keep[k], kl) == 0 && envp[j][kl] == '=')
+				have = 1;
+		const char *v = getenv(keep[k]);
+		if (!have && v) {
+			size_t n = kl + strlen(v) + 2;
+			char *e = malloc(n);
+			snprintf(e, n, "%s=%s", keep[k], v);
+			nenv[ne++] = e;
+		}
+	}
+	long r = raw(SYS_execve, (long)self, (long)nargv, (long)nenv, 0, 0, 0);
 	free(nargv);
+	free(nenv);
 	return r;
 }
 
@@ -734,19 +844,34 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 	}
 }
 
-// ulock_wait(op, addr, value, timeout_us) and ulock_wake(op, addr, wake_value): a futex on the low 32 bits
+// ulock_wait(op, addr, value, timeout_us) and ulock_wake(op, addr, wake_value): a futex on the low 32 bits.
+// A wait that returns without error answers with the number of other waiters left on the address: the user-space
+// locks keep their waiters flag set when it is more than 0, else the next unlock would not wake them
+#define ULOCK_BUCKETS 1024
+static _Atomic int ulock_waiters[ULOCK_BUCKETS];
+
+static long ulock_wait(long addr, long value, struct timespec *ts)
+{
+	_Atomic int *n = &ulock_waiters[(addr >> 2) % ULOCK_BUCKETS];
+
+	atomic_fetch_add(n, 1);
+	long r = raw(SYS_futex, addr, FUTEX_WAIT_PRIVATE, value, ts ? (long)ts : 0, 0, 0);
+	int others = atomic_fetch_sub(n, 1) - 1;
+	if (r == -EAGAIN || r == 0)
+		return others;
+	return r;
+}
+
 static long ulock(long number, long *a)
 {
 	// __ulock_wait2(op, addr, value, timeout in ns, value2): the same wait with a finer timeout
 	if (number == 544) {
 		struct timespec ts = { a[3] / 1000000000, a[3] % 1000000000 };
-		long r = raw(SYS_futex, a[1], FUTEX_WAIT_PRIVATE, a[2], a[3] ? (long)&ts : 0, 0, 0);
-		return r == -EAGAIN ? 0 : r;
+		return ulock_wait(a[1], a[2], a[3] ? &ts : NULL);
 	}
 	if (number == 515) {
 		struct timespec ts = { a[3] / 1000000, (a[3] % 1000000) * 1000 };
-		long r = raw(SYS_futex, a[1], FUTEX_WAIT_PRIVATE, a[2], a[3] ? (long)&ts : 0, 0, 0);
-		return r == -EAGAIN ? 0 : r;
+		return ulock_wait(a[1], a[2], a[3] ? &ts : NULL);
 	}
 	// ULF_WAKE_ALL is 0x100 in the op
 	long r = raw(SYS_futex, a[1], FUTEX_WAKE_PRIVATE, (a[0] & 0x100) ? 0x7fffffff : 1, 0, 0, 0);
@@ -755,14 +880,13 @@ static long ulock(long number, long *a)
 
 static void abort_report(ucontext_t *uc);
 
-// chown and its relatives: in rootless mode the Darwin root is the host user, so root as owner means no change
+// chown and its relatives
 static long chown_at(int fd, const char *path, long uid, long gid, int flags)
 {
+	// the host user stands in for Darwin's root, which may give files to anyone: here the owner stays what it is
 	if (getenv("PDLINUX_ROOTLESS")) {
-		if ((int)uid == 0)
-			uid = -1;
-		if ((int)gid == 0)
-			gid = -1;
+		uid = -1;
+		gid = -1;
 	}
 	long r = syscall(SYS_fchownat, fd, path, (uid_t)(int)uid, (gid_t)(int)gid, flags);
 	return r == -1 ? -errno : r;
@@ -803,10 +927,16 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_renameat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), dirfd(a[2]),
 		           (long)rooted((const char *)a[3], buf2, sizeof(buf2)), 0, 0);
 	}
-	case 467: // fchmodat(fd, path, mode, flags)
-		return raw(SYS_fchmodat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), a[2], 0, 0, 0);
-	case 468: // fchownat(fd, path, uid, gid, flags)
-		return chown_at(dirfd(a[0]), rooted((const char *)a[1], buf, sizeof(buf)), a[2], a[3], (a[4] & 0x20) ? AT_SYMLINK_NOFOLLOW : 0);
+	case 467: { // fchmodat(fd, path, mode, flags)
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_fchmodat, afd, (long)ap, a[2], 0, 0, 0);
+	}
+	case 468: { // fchownat(fd, path, uid, gid, flags)
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return chown_at(afd, ap, a[2], a[3], (a[4] & 0x20) ? AT_SYMLINK_NOFOLLOW : 0);
+	}
 	case 16: return chown_at(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], 0); // chown
 	case 364: return chown_at(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], AT_SYMLINK_NOFOLLOW); // lchown
 	case 123: return chown_at((int)a[0], "", a[1], a[2], AT_EMPTY_PATH); // fchown
@@ -815,15 +945,26 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_linkat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), dirfd(a[2]),
 		           (long)rooted((const char *)a[3], buf2, sizeof(buf2)), (a[4] & 0x40) ? AT_SYMLINK_FOLLOW : 0, 0);
 	}
-	case 472: // unlinkat(fd, path, flags)
-		return raw(SYS_unlinkat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), (a[2] & 0x80) ? AT_REMOVEDIR : 0, 0, 0, 0);
-	case 473: // readlinkat(fd, path, buf, size)
-		return raw(SYS_readlinkat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), a[2], a[3], 0, 0);
-	case 474: // symlinkat(target, fd, path)
-		return raw(SYS_symlinkat, a[0], dirfd(a[1]), (long)rooted((const char *)a[2], buf, sizeof(buf)), 0, 0, 0);
-	case 463: case 464: // openat: an fd-relative path is left alone, an absolute one is rooted
-		return raw(SYS_openat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)),
-		           linux_open_flags(a[2]), a[3], 0, 0);
+	case 472: { // unlinkat(fd, path, flags)
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_unlinkat, afd, (long)ap, (a[2] & 0x80) ? AT_REMOVEDIR : 0, 0, 0, 0);
+	}
+	case 473: { // readlinkat(fd, path, buf, size)
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_readlinkat, afd, (long)ap, a[2], a[3], 0, 0);
+	}
+	case 474: { // symlinkat(target, fd, path)
+		long afd;
+		const char *ap = rooted_at(a[1], (const char *)a[2], buf, sizeof(buf), &afd);
+		return raw(SYS_symlinkat, a[0], afd, (long)ap, 0, 0, 0);
+	}
+	case 463: case 464: { // openat: a path relative to the root's descriptor is rooted like an absolute one
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_openat, afd, (long)ap, linux_open_flags(a[2]), a[3], 0, 0);
+	}
 	case 6: case 399: {
 		long r = raw(SYS_close, a[0], 0, 0, 0, 0, 0);
 		if (r == 0)
@@ -842,7 +983,11 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(number == 23 ? SYS_setuid : number == 181 ? SYS_setgid : number == 182 ? SYS_setresgid : SYS_setresuid,
 		           number >= 182 ? -1 : a[0], a[0], -1, 0, 0, 0);
 	case 33: return raw(SYS_faccessat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
-	case 466: return raw(SYS_faccessat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), a[2], 0, 0, 0);
+	case 466: {
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_faccessat, afd, (long)ap, a[2], 0, 0, 0);
+	}
 	case 57: // symlink(target, path): the target is stored as given, the link goes under the root
 		return raw(SYS_symlink, a[0], (long)rooted((const char *)a[1], buf, sizeof(buf)), 0, 0, 0, 0);
 	case 15: // mknod(path, mode, dev): FIFOs and plain files; device nodes are the host's business
@@ -877,7 +1022,14 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 75: return 0; // madvise: advice only
 	case 92: case 406: return darwin_fcntl(a[0], a[1], a[2]);
+	case 220: return darwin_getattrlist(-1, rooted((const char *)a[0], buf, sizeof(buf)), (const void *)a[1], (void *)a[2], a[3], a[4]);
+	case 228: return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
+	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
+	case 95: case 408: return raw(SYS_fsync, a[0], 0, 0, 0, 0, 0);
+	case 138: return raw(SYS_utimes, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0, 0);
+	case 139: return raw(SYS_futimesat, a[0], 0, a[1], 0, 0, 0);
+	case 234 ... 241: return darwin_xattr(number, a, buf, sizeof(buf));
 	case 169: case 170: // csops: no code-signing flags, any status buffer reads back zeroed
 		if (a[2] && a[3] > 0)
 			memset((void *)a[2], 0, a[3]);
@@ -890,9 +1042,11 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return stat_into(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), number == 340 ? AT_SYMLINK_NOFOLLOW : 0,
 		                 (struct darwin_stat64 *)a[1]);
 	case 339: return stat_into((int)a[0], "", AT_EMPTY_PATH, (struct darwin_stat64 *)a[1]);
-	case 470: // fstatat64, Darwin AT_SYMLINK_NOFOLLOW is 0x20
-		return stat_into(dirfd(a[0]), rooted((const char *)a[1], buf, sizeof(buf)),
-		                 (a[3] & 0x20) ? AT_SYMLINK_NOFOLLOW : 0, (struct darwin_stat64 *)a[2]);
+	case 470: { // fstatat64, Darwin AT_SYMLINK_NOFOLLOW is 0x20
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return stat_into(afd, ap, (a[3] & 0x20) ? AT_SYMLINK_NOFOLLOW : 0, (struct darwin_stat64 *)a[2]);
+	}
 	case 372: return raw(SYS_gettid, 0, 0, 0, 0, 0, 0); // thread_selfid
 	case 366: // bsdthread_register(thread_start, wqthread, pthread size, init data, data size, queue offset)
 		darwin_bsdthread_register(a[0], (const void *)a[3], a[4]);
@@ -964,6 +1118,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return r;
 	}
 	case 520: case 521: // terminate_with_payload, abort_with_payload: the reason string is in the payload
+		if (getenv("PDLINUX_TRACE_ABORT"))
+			abort_report(uc);
 		fprintf(stderr, "pdlinux: the program aborted (namespace %ld, code 0x%lx)\n", a[1], a[2]);
 		raw(SYS_exit_group, 134, 0, 0, 0, 0, 0);
 		return 0;
@@ -1115,8 +1271,11 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 167: return -EPERM; // mount: the host's file systems are mounted already
 	case 199: return raw(SYS_lseek, a[0], a[1], a[2], 0, 0, 0);
 	case 60: return raw(SYS_umask, a[0], 0, 0, 0, 0, 0);
-	case 475: // mkdirat(fd, path, mode)
-		return raw(SYS_mkdirat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), a[2], 0, 0, 0);
+	case 475: { // mkdirat(fd, path, mode)
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return raw(SYS_mkdirat, afd, (long)ap, a[2], 0, 0, 0);
+	}
 	case 136: return raw(SYS_mkdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0, 0);
 	case 116: { // gettimeofday(tv, tz, mach_time): Darwin's timeval is a 64-bit second and a 32-bit microsecond
 		struct timespec ts;
@@ -1150,7 +1309,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 346: return darwin_statfs64(NULL, (int)a[0], (void *)a[1]);
 	// proc_info(call, pid, flavor, arg, buffer, size)
 	case 336: return darwin_proc_info(a[0], a[1], a[2], a[3], (void *)a[4], (size_t)a[5], pid_in, pid_out);
-	case 220: case 427: case 550:
+	case 427: case 550:
 		// sysctl, sysctlbyname, proc_info, getattrlist, fsgetpath, map_with_linking_np: not here yet
 		return -ENOTSUP;
 	default:
@@ -1372,14 +1531,19 @@ static void record_call(long cls, long number, long result)
 	recent_traps[slot].result = result;
 }
 
+static __thread ucontext_t *in_call; // the trap the thread is inside, for PDLINUX_DUMP
+
 static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 {
 	ucontext_t *uc = ctx;
+
 	greg_t *r = uc->uc_mcontext.gregs;
 	long a[6] = { r[REG_RDI], r[REG_RSI], r[REG_RDX], r[REG_R10], r[REG_R8], r[REG_R9] };
 	long nr = si->si_syscall;
 	long cls = (unsigned long)nr >> DARWIN_CLASS_SHIFT, number = nr & 0xffffff;
 	long ret;
+
+	in_call = uc;
 
 	(void)sig;
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
@@ -1415,6 +1579,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 			fprintf(stderr, "pdlinux:   -> %llx, reply bits %x size %d remote %x local %x id %d: %d %d %d %d %d\n",
 			        (unsigned long long)r[REG_RAX], m[0], m[1], m[2], m[3], m[5], m[8], m[9], m[10], m[11], m[12]);
 		}
+		in_call = NULL;
 		dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 		return;
 	} else {
@@ -1422,10 +1587,12 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 		ret = raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 		record_call(cls, number, ret);
 		r[REG_RAX] = ret;
+		in_call = NULL;
 		dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 		return;
 	}
 	set_result(uc, ret);
+	in_call = NULL;
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 }
 
@@ -1492,6 +1659,36 @@ static void abort_report(ucontext_t *uc)
 }
 
 // a crash in the program: where, the frame-pointer chain above it, then out with the signal's status
+// PDLINUX_DUMP: SIGRTMAX on the process makes every thread report where its program is, for hangs
+static void on_dump(int sig, siginfo_t *si, void *ctx)
+{
+	static volatile int started;
+
+	(void)sig, (void)ctx;
+	if (si->si_code != SI_QUEUE) {
+		if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
+			return;
+		char ents[8192];
+		int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY);
+		long n = fd >= 0 ? syscall(SYS_getdents64, fd, ents, sizeof(ents)) : -1;
+		for (long off = 0; off < n;) {
+			// linux_dirent64: ino, off, reclen, type, then the name
+			unsigned short reclen = *(unsigned short *)(ents + off + 16);
+			const char *name = ents + off + 19;
+			if (name[0] != '.')
+				syscall(SYS_rt_tgsigqueueinfo, getpid(), atoi(name), SIGRTMAX, &(siginfo_t){ .si_signo = SIGRTMAX, .si_code = SI_QUEUE });
+			off += reclen;
+		}
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	if (in_call) {
+		fprintf(stderr, "pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)in_call->uc_mcontext.gregs[REG_RAX]);
+		abort_report(in_call);
+	}
+}
+
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
 	ucontext_t *uc = ctx;
@@ -1574,6 +1771,17 @@ void darwin_syscalls_start(void)
 		cl[n] = 0;
 		trace = strstr(cl, getenv("PDLINUX_TRACE_ONLY")) != NULL;
 	}
+	// PDLINUX_TRACE_FILE=path: the trace goes to a file, per program, for daemons that close or redirect stderr
+	if (trace && getenv("PDLINUX_TRACE_FILE")) {
+		char name[1100];
+		snprintf(name, sizeof(name), "%s.%d", getenv("PDLINUX_TRACE_FILE"), (int)getpid());
+		int fd = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+		FILE *tf = fd >= 0 ? fdopen(fcntl(fd, F_DUPFD_CLOEXEC, 900), "a") : NULL;
+		if (tf) {
+			setvbuf(tf, NULL, _IOLBF, 0);
+			stderr = tf;
+		}
+	}
 	// an exec from inside the trap handler hands this process a mask with SIGSYS blocked
 	sigset_t sys;
 	sigemptyset(&sys);
@@ -1596,6 +1804,10 @@ void darwin_syscalls_start(void)
 		perror("pdlinux: sigaltstack");
 	struct kernel_sigaction fault = ksa;
 	fault.handler = on_fault;
+	if (getenv("PDLINUX_DUMP")) {
+		struct sigaction da = { .sa_sigaction = on_dump, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART };
+		sigaction(SIGRTMAX, &da, NULL);
+	}
 	syscall(SYS_rt_sigaction, SIGSEGV, &fault, NULL, 8);
 	syscall(SYS_rt_sigaction, SIGBUS, &fault, NULL, 8);
 	syscall(SYS_rt_sigaction, SIGILL, &fault, NULL, 8);

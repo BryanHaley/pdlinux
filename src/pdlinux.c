@@ -90,8 +90,24 @@ static void map_image(const char *path, struct image *img, int slid)
 	if (file == MAP_FAILED)
 		die("cannot read", path);
 
+	// a universal file holds one Mach-O per architecture, big-endian table in front: take the x86_64 one
+	uint8_t *whole = file;
+	size_t whole_size = st.st_size;
+	if (file[0] == 0xca && file[1] == 0xfe && file[2] == 0xba && file[3] == 0xbe) {
+		uint32_t n = __builtin_bswap32(*(const uint32_t *)(file + 4));
+		for (uint32_t i = 0; i < n && 8 + (i + 1) * 20 <= (size_t)st.st_size; i++) {
+			const uint32_t *arch = (const void *)(file + 8 + i * 20);
+			uint64_t off = __builtin_bswap32(arch[2]), size = __builtin_bswap32(arch[3]);
+
+			if (__builtin_bswap32(arch[0]) == CPU_TYPE_X86_64 && off + size <= (uint64_t)st.st_size) {
+				file += off;
+				st.st_size = size;
+				break;
+			}
+		}
+	}
 	const struct mach_header_64 *mh = (const void *)file;
-	if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64)
+	if (st.st_size < (off_t)sizeof(*mh) || mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64)
 		die("not an x86_64 Mach-O", path);
 	if (mh->filetype != MH_EXECUTE && mh->filetype != MH_DYLINKER)
 		die("not an executable or dyld", path);
@@ -167,7 +183,7 @@ static void map_image(const char *path, struct image *img, int slid)
 		img->entry += img->slide;
 	else
 		die("no entry point", path);
-	munmap(file, st.st_size);
+	munmap(whole, whole_size);
 	close(fd);
 }
 

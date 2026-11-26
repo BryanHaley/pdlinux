@@ -83,6 +83,7 @@ static struct workloop {
 	uint64_t id;
 	int busy, requested;
 	uint32_t qos;
+	uint64_t hold; // no worker before this time: libdispatch is still setting the loop up
 	struct kevent_qos_s req; // the thread request, delivered to the worker as its first event
 } workloops[MAX_WORKLOOPS];
 
@@ -238,9 +239,15 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	if (e->filter == EVFILT_WORKLOOP)
 		return apply_workloop(wl, e);
 	// the kernel makes a workloop when its first event source arrives, and its events start the worker. A direct
-	// receive (MACH_RCV_MSG) belongs to a loop libdispatch is still setting up and asks for its worker itself
-	if (wl && e->filter == EVFILT_MACHPORT && !(e->fflags & 0x2) && (e->flags & EV_ADD) && !workloop(wl, 1))
-		return ENOMEM;
+	// receive (MACH_RCV_MSG) comes from a loop libdispatch is still setting up: the worker waits a moment
+	if (wl && e->filter == EVFILT_MACHPORT && (e->flags & EV_ADD)) {
+		int made = !workloop(wl, 0);
+		struct workloop *w = workloop(wl, 1);
+		if (!w)
+			return ENOMEM;
+		if (made && (e->fflags & 0x2))
+			w->hold = now_ns() + 100000000ull;
+	}
 	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
 	            e->filter == EVFILT_MACHPORT;
@@ -440,6 +447,15 @@ static void *engine(void *unused)
 			struct workloop *w = &workloops[i];
 			if (!w->id || w->busy)
 				continue;
+			if (w->hold) {
+				uint64_t t = now_ns();
+				if (t < w->hold) {
+					if (w->hold < next)
+						next = w->hold;
+					continue;
+				}
+				w->hold = 0;
+			}
 			int req = w->requested;
 			if (req)
 				batch[0] = w->req;
