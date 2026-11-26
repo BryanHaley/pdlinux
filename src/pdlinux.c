@@ -12,15 +12,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "commpage.h"
 #include "console.h"
 #include "machc.h"
 #include "machd.h"
+#include "vmmap.h"
 #include "darwin_syscalls.h"
 
 // the Mach-O file format, as it is laid out on disk
 #define MH_MAGIC_64 0xfeedfacfu
-#define CPU_TYPE_X86_64 0x01000007
+#ifdef PD_ARM64
+#define CPU_TYPE_HOST 0x0100000c
+#define ARCH_NAME "arm64"
+#else
+#define CPU_TYPE_HOST 0x01000007
+#define ARCH_NAME "x86_64"
+#endif
 #define MH_EXECUTE 2
 #define MH_DYLINKER 7
 #define MH_PIE 0x200000u
@@ -28,7 +36,13 @@
 #define LC_UNIXTHREAD 0x5
 #define LC_MAIN (0x28 | 0x80000000u)
 #define LC_LOAD_DYLINKER 0xe
-#define x86_THREAD_STATE64 4
+#ifdef PD_ARM64
+#define THREAD_STATE_FLAVOR 6 /* ARM_THREAD_STATE64 */
+#define THREAD_STATE_PC 32 /* x0-x28, fp, lr, sp, then pc */
+#else
+#define THREAD_STATE_FLAVOR 4 /* x86_THREAD_STATE64 */
+#define THREAD_STATE_PC 16
+#endif
 
 struct mach_header_64 {
 	uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
@@ -54,7 +68,7 @@ struct entry_point_command {
 // LC_UNIXTHREAD: flavor, count, then the x86_64 thread state, rip is its 17th register
 struct thread_command {
 	uint32_t cmd, cmdsize, flavor, count;
-	uint64_t regs[21];
+	uint64_t regs[34];
 };
 
 static void die(const char *what, const char *detail)
@@ -93,22 +107,33 @@ static void map_image(const char *path, struct image *img, int slid)
 	// a universal file holds one Mach-O per architecture, big-endian table in front: take the x86_64 one
 	uint8_t *whole = file;
 	size_t whole_size = st.st_size;
+	uint64_t pick_off = 0, pick_size = 0;
+	int found = 0;
 	if (file[0] == 0xca && file[1] == 0xfe && file[2] == 0xba && file[3] == 0xbe) {
 		uint32_t n = __builtin_bswap32(*(const uint32_t *)(file + 4));
 		for (uint32_t i = 0; i < n && 8 + (i + 1) * 20 <= (size_t)st.st_size; i++) {
 			const uint32_t *arch = (const void *)(file + 8 + i * 20);
 			uint64_t off = __builtin_bswap32(arch[2]), size = __builtin_bswap32(arch[3]);
 
-			if (__builtin_bswap32(arch[0]) == CPU_TYPE_X86_64 && off + size <= (uint64_t)st.st_size) {
-				file += off;
-				st.st_size = size;
-				break;
+			if (__builtin_bswap32(arch[0]) == CPU_TYPE_HOST && off + size <= (uint64_t)st.st_size) {
+				// arm64e is preferred over plain arm64: the lowering makes either run
+				int e = (__builtin_bswap32(arch[1]) & 0xff) == 2;
+
+				if (!found || e) {
+					pick_off = off;
+					pick_size = size;
+					found = 1;
+				}
 			}
+		}
+		if (found) {
+			file += pick_off;
+			st.st_size = pick_size;
 		}
 	}
 	const struct mach_header_64 *mh = (const void *)file;
-	if (st.st_size < (off_t)sizeof(*mh) || mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64)
-		die("not an x86_64 Mach-O", path);
+	if (st.st_size < (off_t)sizeof(*mh) || mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_HOST)
+		die("not an " ARCH_NAME " Mach-O", path);
 	if (mh->filetype != MH_EXECUTE && mh->filetype != MH_DYLINKER)
 		die("not an executable or dyld", path);
 	memset(img, 0, sizeof(*img));
@@ -129,8 +154,9 @@ static void map_image(const char *path, struct image *img, int slid)
 	}
 	int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
 	if (slid && hi > lo) {
-		void *base = mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (base == MAP_FAILED)
+		long b = pd_mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 0);
+		void *base = (void *)b;
+		if (b < 0 && b > -4096)
 			die("cannot reserve space for", path);
 		img->slide = (uint64_t)base - lo;
 		map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
@@ -154,6 +180,11 @@ static void map_image(const char *path, struct image *img, int slid)
 				die("cannot map segment", seg->segname);
 			if (seg->filesize)
 				memcpy(at, file + seg->fileoff, seg->filesize);
+#ifdef PD_ARM64
+			// no code in memory carries a PAC instruction, an svc or a tpidrro read as it came from the file
+			if (seg->initprot & 4)
+				arch_lower_image(img->slide, file);
+#endif
 			if (mprotect(at, seg->vmsize, prot_of(seg->initprot)) != 0)
 				die("cannot protect segment", seg->segname);
 			if (strncmp(seg->segname, "__TEXT", 16) == 0)
@@ -164,9 +195,9 @@ static void map_image(const char *path, struct image *img, int slid)
 		} else if (cmd->cmd == LC_UNIXTHREAD) {
 			const struct thread_command *th = (const void *)lc;
 
-			if (th->flavor != x86_THREAD_STATE64)
-				die("LC_UNIXTHREAD is not x86_64 thread state", path);
-			img->entry = th->regs[16];
+			if (th->flavor != THREAD_STATE_FLAVOR)
+				die("LC_UNIXTHREAD is not " ARCH_NAME " thread state", path);
+			img->entry = th->regs[THREAD_STATE_PC];
 			img->has_thread = 1;
 		} else if (cmd->cmd == LC_LOAD_DYLINKER) {
 			// the name sits at the offset its lc_str gives, from the start of the command
@@ -188,11 +219,17 @@ static void map_image(const char *path, struct image *img, int slid)
 }
 
 // the stack a static macOS program starts with: argc, argv, NULL, envp, NULL, apple strings, NULL
+#ifdef PD_ARM64
+#define STACK_BASE 0x16f600000ull
+#else
+#define STACK_BASE 0x7ff7bf700000ull
+#endif
+
 static uint64_t *build_stack(int argc, char **argv, char **envp, const char *exec_path, uint64_t main_header)
 {
 	size_t envc = 0, stack_size = 8 << 20;
 	// where libpthread takes the main thread's stack to be, so stack walkers find their frames inside its bounds
-	uint8_t *stack = mmap((void *)0x7ff7bf700000ull, stack_size, PROT_READ | PROT_WRITE,
+	uint8_t *stack = mmap((void *)STACK_BASE, stack_size, PROT_READ | PROT_WRITE,
 	                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_FIXED_NOREPLACE, -1, 0);
 	static char apple_path[4096];
 
@@ -340,6 +377,9 @@ int main(int argc, char **argv, char **envp)
 	}
 	const char *path = argv[1];
 	exec_shebang_or_elf(path, argc - 1, argv + 1, envp);
+#ifdef PD_ARM64
+	arch_init_process();
+#endif
 	commpage_map();
 	map_image(path, &img, 0);
 	if (argv0)
@@ -365,6 +405,10 @@ int main(int argc, char **argv, char **envp)
 	uint64_t *sp = build_stack(argc - 1, argv + 1, envp, path, main_header);
 	darwin_syscalls_start();
 	pdlinux_register_schemes(path);
+#ifdef PD_ARM64
+	if (img.has_main)
+		die("an LC_MAIN program needs dyld", path);
+#else
 	if (img.has_main) {
 		char **pargv = (char **)(sp + 1), **penvp = pargv + (argc - 1) + 1, **papple = penvp;
 
@@ -374,13 +418,26 @@ int main(int argc, char **argv, char **envp)
 		darwin_syscalls_block();
 		exit(((main_fn)img.entry)(argc - 1, pargv, penvp, papple));
 	}
+#endif
 	// LC_UNIXTHREAD: enter like the kernel would, the new stack with argc on top and nothing else set up
 	darwin_syscalls_block();
+#ifdef PD_ARM64
+	// TPIDR_EL0 is the program's TSD base from here on, zero until libpthread sets it, x18 keeps the host's
+	__asm__ volatile("mov sp, %0\n\t"
+	                 "mov x29, xzr\n\t"
+	                 "mov x30, xzr\n\t"
+	                 "msr tpidr_el0, xzr\n\t"
+	                 "br %1\n\t"
+	                 :
+	                 : "r"(sp), "r"(img.entry)
+	                 : "memory");
+#else
 	__asm__ volatile("mov %0, %%rsp\n\t"
 	                 "xor %%rbp, %%rbp\n\t"
 	                 "jmp *%1\n\t"
 	                 :
 	                 : "r"(sp), "r"(img.entry)
 	                 : "memory");
+#endif
 	__builtin_unreachable();
 }

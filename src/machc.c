@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "darwin_syscalls.h"
 #include "machc.h"
 #include "machd.h"
@@ -311,7 +312,7 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 				memcpy(data + ool, (void *)addr, len);
 			*(uint64_t *)d = ool;
 			if (d[8] && len) // deallocate: the sender gives the memory up
-				munmap((void *)(addr & ~4095ull), ((addr & 4095) + len + 4095) & ~4095ull);
+				munmap((void *)(addr & ~4095ull), ((addr & 4095) + len + 4095) & ~4095ull); /* host pages */
 			ool += len;
 			d += 16;
 		}
@@ -412,6 +413,7 @@ static uint64_t mach_now(void)
 
 static void *timer_loop(void *unused)
 {
+	PD_THREAD_INIT();
 	(void)unused;
 	pthread_mutex_lock(&timer_lock);
 	for (;;) {

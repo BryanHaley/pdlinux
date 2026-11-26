@@ -5,6 +5,7 @@
 #define PDLINUX_THREADS_H
 
 #include <stdint.h>
+#include <ucontext.h>
 
 extern __thread uint32_t thread_port;
 
@@ -19,6 +20,7 @@ void darwin_workq_register(uint64_t wqthread, uint64_t pthsize);
 long darwin_workq_request(int count, uint64_t pp);
 int darwin_workq_park(uint64_t *regs);
 uint64_t darwin_workq_current_workloop(void);
+void threads_set_entry_regs(ucontext_t *uc, const uint64_t *regs);
 void darwin_workq_after_fork(void);
 
 #endif

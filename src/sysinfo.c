@@ -22,6 +22,7 @@
 #include "commpage.h"
 #include "drm.h"
 #include "machc.h"
+#include "arch.h"
 #include "sysinfo.h"
 
 long uid_out(long uid);
@@ -72,7 +73,11 @@ static int lookup(const char *name, struct value *v)
 		gethostname(hostname, sizeof(hostname) - 1);
 		*v = (struct value){ STR, hostname, 0 };
 	} else if (!strcmp(name, "hw.machine"))
+		#ifdef PD_ARM64
+		*v = (struct value){ STR, "arm64", 0 };
+#else
 		*v = (struct value){ STR, "x86_64", 0 };
+#endif
 	else if (!strcmp(name, "hw.model"))
 		*v = (struct value){ STR, "pdlinux", 0 };
 	else if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.availcpu") || !strcmp(name, "hw.logicalcpu") ||
@@ -80,7 +85,7 @@ static int lookup(const char *name, struct value *v)
 	         !strcmp(name, "hw.physicalcpu_max"))
 		*v = (struct value){ I32, NULL, cpus };
 	else if (!strcmp(name, "hw.pagesize"))
-		*v = (struct value){ I32, NULL, 4096 };
+		*v = (struct value){ I32, NULL, PD_PAGE_SIZE };
 	else if (!strcmp(name, "hw.memsize"))
 		*v = (struct value){ I64, NULL, mem };
 	else if (!strncmp(name, "kern.pd_dri.", 12)) {

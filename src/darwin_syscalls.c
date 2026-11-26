@@ -28,6 +28,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "arch.h"
+#include "vmmap.h"
 #include "attrlist.h"
 #include "darwin_syscalls.h"
 #include "memobj.h"
@@ -57,6 +59,10 @@
 #define DARWIN_CLASS_MACHDEP 3
 
 #define EFLAGS_CF 0x1
+#ifdef PD_ARM64
+// arm64: x16 is the call number, negative for a Mach trap, 0x80000000 for a machine-dependent call (number in x3)
+#define MACHDEP_X16 0x80000000L
+#endif
 // arch_prctl's code for setting the %gs base
 #define ARCH_SET_GS_CODE 0x1001
 
@@ -145,17 +151,15 @@ static int linux_mmap_flags(long f)
 // a result in Linux form, -errno on failure, becomes Darwin's: carry set and the Darwin errno in rax
 static void set_result(ucontext_t *uc, long ret)
 {
-	greg_t *r = uc->uc_mcontext.gregs;
-
 	if (ret == NO_ERRNO_DONE)
 		return;
 
 	if (ret < 0 && ret > -4096) {
-		r[REG_RAX] = darwin_errno(-ret);
-		r[REG_EFL] |= EFLAGS_CF;
+		arch_set_ret0(uc, darwin_errno(-ret));
+		arch_set_carry(uc, 1);
 	} else {
-		r[REG_RAX] = ret;
-		r[REG_EFL] &= ~(greg_t)EFLAGS_CF;
+		arch_set_ret0(uc, ret);
+		arch_set_carry(uc, 0);
 	}
 }
 
@@ -203,7 +207,7 @@ static int semaphore_signal_one(uint32_t name)
 // arguments past the sixth: the stub's caller left them on the stack above the return address
 static long stack_arg(ucontext_t *uc, int i)
 {
-	return *(long *)(uc->uc_mcontext.gregs[REG_RSP] + 8 + 8 * i);
+	return arch_stack_arg(uc, i);
 }
 
 // Darwin's struct kevent (32 bytes) and kevent64_s (48) carried as kevent_qos_s and back
@@ -459,9 +463,11 @@ static long darwin_fork(void)
 		machc_after_fork();
 		darwin_kevent_after_fork();
 		darwin_workq_after_fork();
+#ifndef PD_ARM64
 		if (raw(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (long)pdlinux_allowed_start,
 		        (long)(pdlinux_allowed_end - pdlinux_allowed_start), (long)&dispatch_selector, 0) != 0)
 			raw(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+#endif
 	}
 	return pid;
 }
@@ -603,6 +609,7 @@ static const char *rooted(const char *path, char *buf, size_t size);
 // where /var and /private live: the PureDarwin root is read-only, a program's run-time state needs to be written
 static char state_dir[1024];
 
+const char *pdlinux_state_dir(void);
 static const char *state(void)
 {
 	if (!state_dir[0]) {
@@ -613,6 +620,11 @@ static const char *state(void)
 			snprintf(state_dir, sizeof(state_dir), "%s/pdlinux-state", rt ? rt : "/tmp");
 	}
 	return state_dir;
+}
+
+const char *pdlinux_state_dir(void)
+{
+	return state();
 }
 
 // makes every directory above a path, as a program creating files under /var expects them there
@@ -1961,12 +1973,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 58: rooted_nofollow = 1; return link_target_read(58, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], 0);
 	// munmap and mprotect: Darwin truncates the address to its page and stretches the length to match, Linux refuses
-	case 73: case 74: {
-		long off = a[0] & 4095;
-		if (number == 73)
-			return raw(SYS_munmap, a[0] - off, a[1] + off, 0, 0, 0, 0);
-		return raw(SYS_mprotect, a[0] - off, a[1] + off, a[2], 0, 0, 0);
-	}
+	case 73: return pd_munmap((void *)a[0], a[1]);
+	case 74: return pd_mprotect((void *)a[0], a[1], (int)a[2]);
 	case 75: return 0; // madvise: advice only
 	case 92: case 406: return darwin_fcntl(a[0], a[1], a[2]);
 	case 220: { // getattrlist: the name is the guest's last component, the host's root is "Linux" on the volume
@@ -2001,7 +2009,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			memset((void *)a[2], 0, a[3]);
 		return 0;
 	case 177: case 179: return 0; // kdebug: no tracing here
-	case 197: return raw(SYS_mmap, a[0], a[1], a[2], linux_mmap_flags(a[3]), a[4], a[5]);
+	case 197: return pd_mmap((void *)a[0], a[1], (int)a[2], linux_mmap_flags(a[3]), (int)a[4], a[5], (a[3] & PD_MAP_JIT) != 0);
 	case 294: return -ENOMEM; // shared_region_check_np: no shared cache is mapped
 	case 327: return 0; // issetugid: never set-id here
 	case 331: { // __disable_threadsignal(on): pthread_exit calls it so no handler runs on a thread being torn down
@@ -2010,6 +2018,9 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			uint64_t all = ~0ULL;
 			all &= ~((1ULL << (SIGSYS - 1)) | (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1)) | (1ULL << (SIGILL - 1)) |
 			         (1ULL << (SIGFPE - 1)));
+#ifdef PD_ARM64
+			all &= ~(1ULL << (SIGTRAP - 1));
+#endif
 			syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, NULL, 8);
 			// the handler's return restores the mask it was entered with, so the new one goes there too
 			uint64_t cur;
@@ -2052,10 +2063,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		case 0x04: {
 			uint64_t regs[8];
 			darwin_workq_park(regs);
-			greg_t *g = uc->uc_mcontext.gregs;
-			g[REG_RDI] = regs[0], g[REG_RSI] = regs[1], g[REG_RDX] = regs[2], g[REG_RCX] = regs[3];
-			g[REG_R8] = regs[4], g[REG_R9] = regs[5], g[REG_RSP] = regs[6], g[REG_RIP] = regs[7];
-			g[REG_RBP] = 0;
+			threads_set_entry_regs(uc, regs);
 			return NO_ERRNO_DONE;
 		}
 		default: return 0; // NEWSPISUPP, SHOULD_NARROW, SET_EVENT_MANAGER_PRIORITY, SETUP_DISPATCH
@@ -2095,8 +2103,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		long r = ulock(number, a);
 		// ULF_NO_ERRNO: the error comes back as a plain negative Darwin errno, carry clear
 		if (r < 0 && (a[0] & 0x01000000)) {
-			uc->uc_mcontext.gregs[REG_RAX] = -(long)darwin_errno(-r);
-			uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)EFLAGS_CF;
+			arch_set_ret0(uc, -(long)darwin_errno(-r));
+			arch_set_carry(uc, 0);
 			return NO_ERRNO_DONE;
 		}
 		return r;
@@ -2165,7 +2173,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 2: case 66: { // fork and vfork: rdx says which side, 0 in the parent and 1 in the child
 		long pid = darwin_fork();
 		if (pid >= 0)
-			uc->uc_mcontext.gregs[REG_RDX] = pid == 0;
+			arch_set_ret1(uc, pid == 0);
 		return pid == 0 ? pid_out(getppid()) : pid_out(pid);
 	}
 	case 244: // posix_spawn(&pid, path, args desc, argv, envp)
@@ -2175,7 +2183,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		long r = raw(SYS_pipe2, (long)fds, 0, 0, 0, 0, 0);
 		if (r < 0)
 			return r;
-		uc->uc_mcontext.gregs[REG_RDX] = fds[1];
+		arch_set_ret1(uc, fds[1]);
 		return fds[0];
 	}
 	case 39: return pid_out(getppid());
@@ -2457,22 +2465,25 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 	}
 	case 10: { // vm_allocate(task, &addr, size, flags): VM_FLAGS_ANYWHERE is bit 0
 		uint64_t *addr = (uint64_t *)a[1];
-		void *p = mmap((a[3] & 1) ? NULL : (void *)*addr, a[2], PROT_READ | PROT_WRITE,
-		               MAP_PRIVATE | MAP_ANONYMOUS | ((a[3] & 1) ? 0 : MAP_FIXED_NOREPLACE), -1, 0);
-		if (p == MAP_FAILED)
+		long p = pd_mmap((a[3] & 1) ? NULL : (void *)*addr, a[2], PROT_READ | PROT_WRITE,
+		                 MAP_PRIVATE | MAP_ANONYMOUS | ((a[3] & 1) ? 0 : MAP_FIXED_NOREPLACE), -1, 0, 0);
+		if (p < 0 && p > -4096)
 			return KERN_NO_SPACE;
 		*addr = (uint64_t)p;
 		return KERN_SUCCESS;
 	}
 	case 15: { // vm_map(task, &addr, size, mask, flags, protection): anonymous memory aligned to mask + 1
-		uint64_t *addr = (uint64_t *)a[1], size = a[2], mask = a[3];
+		uint64_t *addr = (uint64_t *)a[1], size = PD_ROUND_UP((uint64_t)a[2]), mask = a[3];
 		int anywhere = a[4] & 1;
 		uint8_t *p;
 
+		if (mask < PD_PAGE_MASK)
+			mask = PD_PAGE_MASK;
 		if (!anywhere) {
-			p = mmap((void *)*addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-			if (p == MAP_FAILED)
+			long q = pd_mmap((void *)*addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0, 0);
+			if (q < 0 && q > -4096)
 				return KERN_NO_SPACE;
+			p = (uint8_t *)q;
 		} else {
 			// libdispatch (tag 74) indexes its continuation heap by CPU number, which it reads from the low 12 bits
 			// of the IDT limit with sidt as xnu arranges; on Linux that is 0xfff, so the heap gets address space
@@ -2491,12 +2502,22 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 			p = aligned;
 		}
 		if ((a[5] & 7) != 3)
-			mprotect(p, size, a[5] & 7);
+			pd_mprotect(p, size, a[5] & 7);
 		*addr = (uint64_t)p;
 		return KERN_SUCCESS;
 	}
-	case 12: return munmap((void *)a[1], a[2]) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_deallocate
-	case 14: return mprotect((void *)a[1], a[2], a[4] & 7) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_protect
+	case 12: return pd_munmap((void *)a[1], a[2]) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_deallocate
+	case 14: return pd_mprotect((void *)a[1], a[2], a[4] & 7) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_protect
+	case 3: { // mach_absolute_time, read by the stub when the commpage has no user timebase
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+		return (long)((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+	}
+	case 4: { // mach_continuous_time
+		struct timespec ts;
+		clock_gettime(CLOCK_BOOTTIME, &ts);
+		return (long)((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+	}
 	case 89: { // mach_timebase_info: nanoseconds already
 		uint32_t *info = (uint32_t *)a[0];
 		info[0] = 1, info[1] = 1;
@@ -2581,76 +2602,125 @@ static void record_call(long cls, long number, long result)
 static int dump_on;
 static __thread ucontext_t *in_call; // the trap the thread is inside, for PDLINUX_DUMP
 
-static void on_sigsys(int sig, siginfo_t *si, void *ctx)
-{
-	ucontext_t *uc = ctx;
+static long machdep_call(long number, long *a);
 
-	greg_t *r = uc->uc_mcontext.gregs;
-	long a[6] = { r[REG_RDI], r[REG_RSI], r[REG_RDX], r[REG_R10], r[REG_R8], r[REG_R9] };
-	long nr = si->si_syscall;
-	long cls = (unsigned long)nr >> DARWIN_CLASS_SHIFT, number = nr & 0xffffff;
+// one trapped Darwin call: the class and number, the arguments and the result go through the context's registers
+static void trap_dispatch(ucontext_t *uc, long cls, long number, long nr)
+{
+	long a[6];
 	long ret;
 
+	arch_args(uc, a);
 	in_call = uc;
-
-	(void)sig;
-	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-	// the dump signal has to reach a thread that waits in a call, whatever the program blocks
 	if (dump_on) {
 		uint64_t rt = 1ull << (SIGRTMAX - 1);
 		syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &rt, NULL, 8);
 	}
 	if (trace)
 		pd_log("pdlinux: [%d] %s %ld (%lx, %lx, %lx, %lx, %lx, %lx) from %llx\n", (int)gettid(), cls == DARWIN_CLASS_MACH ? "trap" : "call",
-		        number, a[0], a[1], a[2], a[3], a[4], a[5], (unsigned long long)r[REG_RIP]);
+		        number, a[0], a[1], a[2], a[3], a[4], a[5], (unsigned long long)arch_pc(uc));
 	if (cls == DARWIN_CLASS_UNIX) {
-		// rdx is the second result: 0 unless the call sets it (pipe's write end, fork's child flag)
-		r[REG_RDX] = 0;
+		// the second result register is 0 unless the call sets it (pipe's write end, fork's child flag)
+		arch_set_ret1(uc, 0);
 		ret = unix_call(number, a, uc);
 		record_call(cls, number, ret);
 		if (trace)
 			pd_log("pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
 	} else if (cls == DARWIN_CLASS_MACHDEP) {
-		// 3 is thread_fast_set_cthread_self64: Darwin keeps a thread's TSD at %gs, Linux lets a thread set its own %gs base
-		if (number == 3)
-			ret = raw(SYS_arch_prctl, ARCH_SET_GS_CODE, a[0], 0, 0, 0, 0);
-		else {
-			pd_log("pdlinux: machine-dependent call %ld not emulated yet\n", number);
-			ret = -ENOSYS;
-		}
+		ret = machdep_call(number, a);
 		if (trace)
 			pd_log("pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
 	} else if (cls == DARWIN_CLASS_MACH) {
-		r[REG_RAX] = mach_call(number, a, uc);
-		record_call(cls, number, r[REG_RAX]);
+		long r = mach_call(number, a, uc);
+		arch_set_ret0(uc, r);
+		record_call(cls, number, r);
 		if (trace && number != 15 && number != 47)
-			pd_log("pdlinux: [%d]   -> %llx\n", (int)gettid(), (unsigned long long)r[REG_RAX]);
+			pd_log("pdlinux: [%d]   -> %llx\n", (int)gettid(), (unsigned long long)r);
 		if (trace && number == 15)
-			pd_log("pdlinux:   -> %llx, address %llx\n", (unsigned long long)r[REG_RAX], (unsigned long long)*(uint64_t *)a[1]);
+			pd_log("pdlinux:   -> %llx, address %llx\n", (unsigned long long)r, (unsigned long long)*(uint64_t *)a[1]);
 		if (trace && number == 47) {
 			const int32_t *m = (const int32_t *)a[0];
 			pd_log("pdlinux:   -> %llx, reply bits %x size %d remote %x local %x id %d: %d %d %d %d %d\n",
-			        (unsigned long long)r[REG_RAX], m[0], m[1], m[2], m[3], m[5], m[8], m[9], m[10], m[11], m[12]);
+			        (unsigned long long)r, m[0], m[1], m[2], m[3], m[5], m[8], m[9], m[10], m[11], m[12]);
 		}
 		in_call = NULL;
-		dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 		return;
 	} else {
 		// a Linux-numbered call from the program: it means what it says, the hello test makes those
 		ret = raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 		record_call(cls, number, ret);
-		r[REG_RAX] = ret;
+		arch_set_ret0(uc, ret);
 		in_call = NULL;
-		dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 		return;
 	}
 	set_result(uc, ret);
 	in_call = NULL;
+}
+
+// machine-dependent calls: the thread's TSD base
+static long machdep_call(long number, long *a)
+{
+#ifdef PD_ARM64
+	// 2 is thread_set_tsd_base(base): the base lives in TPIDR_EL0 while the program runs
+	if (number == 2) {
+		arch_set_tsd_base((uint64_t)a[0]);
+		return 0;
+	}
+#else
+	// 3 is thread_fast_set_cthread_self64: Darwin keeps a thread's TSD at %gs, Linux lets a thread set its own %gs base
+	if (number == 3)
+		return raw(SYS_arch_prctl, ARCH_SET_GS_CODE, a[0], 0, 0, 0, 0);
+#endif
+	pd_log("pdlinux: machine-dependent call %ld not emulated yet\n", number);
+	return -ENOSYS;
+}
+
+#ifdef PD_ARM64
+void pdlinux_trap_entry(ucontext_t *uc)
+{
+	// a 32-bit move leaves the upper half clear, so a Mach trap's negative number arrives as a 32-bit value
+	uint32_t w = (uint32_t)uc->uc_mcontext.regs[16];
+	int32_t n = (int32_t)w;
+
+	if (w == (uint32_t)MACHDEP_X16)
+		trap_dispatch(uc, DARWIN_CLASS_MACHDEP, (long)uc->uc_mcontext.regs[3], n);
+	else if (n < 0)
+		trap_dispatch(uc, DARWIN_CLASS_MACH, -(long)n, n);
+	else
+		trap_dispatch(uc, DARWIN_CLASS_UNIX, n, n);
+}
+
+// svc #0x80 lowered to brk #0x80 raises SIGTRAP, one the seccomp net leaves in the program raises SIGSYS
+static void on_trap(int sig, siginfo_t *si, void *ctx)
+{
+	if (!arch_trap_syscall(sig, si, ctx, pdlinux_trap_entry))
+		signals_chain(sig, si, ctx);
+}
+#else
+static void on_sigsys(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+	long nr = si->si_syscall;
+
+	(void)sig;
+	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+	trap_dispatch(uc, (unsigned long)nr >> DARWIN_CLASS_SHIFT, nr & 0xffffff, nr);
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 }
+#endif
 
 // the handler returns through this, in the region dispatch always allows, so rt_sigreturn itself is not trapped
 extern void pdlinux_restorer(void);
+#ifdef PD_ARM64
+__asm__(".text\n"
+        ".globl pdlinux_allowed_start, pdlinux_allowed_end, pdlinux_restorer\n"
+        "pdlinux_allowed_start:\n"
+        "pdlinux_restorer:\n"
+        "  mov x8, #139\n"
+        "  svc #0\n"
+        "  brk #0\n"
+        "pdlinux_allowed_end:\n");
+#else
 __asm__(".text\n"
         ".globl pdlinux_allowed_start, pdlinux_allowed_end, pdlinux_restorer\n"
         "pdlinux_allowed_start:\n"
@@ -2659,6 +2729,7 @@ __asm__(".text\n"
         "  syscall\n"
         "  hlt\n"
         "pdlinux_allowed_end:\n");
+#endif
 
 // the kernel's own sigaction layout: glibc's would put its own restorer outside the allowed region
 struct kernel_sigaction {
@@ -2692,11 +2763,10 @@ static void describe(const char *what, unsigned long addr)
 // abort() in Darwin code: who called it, from the frame chain at the system call
 static void abort_report(ucontext_t *uc)
 {
-	greg_t *r = uc->uc_mcontext.gregs;
-	uint64_t *fp = (uint64_t *)r[REG_RBP];
+	uint64_t *fp = (uint64_t *)arch_fp(uc);
 
 	pd_log("pdlinux: [%d] abort\n", (int)getpid());
-	describe("rip", (unsigned long)r[REG_RIP]);
+	describe("rip", arch_pc(uc));
 	pd_log("pdlinux:   thread %d, recent calls (class/number:result):", (int)gettid());
 	for (unsigned i = 0, n = atomic_load(&recent_next); i < 40 && i < n; i++) {
 		unsigned slot = (n - 1 - i) % RECENT_TRAPS;
@@ -2741,7 +2811,7 @@ static void on_dump(int sig, siginfo_t *si, void *ctx)
 	while (__atomic_exchange_n(&printing, 1, __ATOMIC_ACQUIRE))
 		syscall(SYS_sched_yield);
 	if (in_call) {
-		pd_log("pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)in_call->uc_mcontext.gregs[REG_RAX]);
+		pd_log("pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)arch_ret0(in_call));
 		abort_report(in_call);
 	} else
 		pd_log("pdlinux: thread %d is in the program, not a call\n", (int)gettid());
@@ -2751,11 +2821,17 @@ static void on_dump(int sig, siginfo_t *si, void *ctx)
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
 	ucontext_t *uc = ctx;
-	greg_t *r = uc->uc_mcontext.gregs;
-	uint64_t *fp = (uint64_t *)r[REG_RBP];
+	unsigned long *r = arch_regs(uc);
+	uint64_t *fp = (uint64_t *)arch_fp(uc);
 
+#ifdef PD_ARM64
+	if (sig == SIGILL && arch_emulate_ill(uc))
+		return;
+	char selector_was = 0;
+#else
 	char selector_was = dispatch_selector;
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+#endif
 	{
 		// the Darwin program's name: what follows --argv0 on the loader's command line, else its last word
 		char cl[1024], *name = "?";
@@ -2784,12 +2860,18 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
 		}
 		pd_log("pdlinux: [%d %s] signal %d, address %p\n", (int)getpid(), name, sig, si->si_addr);
 	}
-	describe("rip", (unsigned long)r[REG_RIP]);
+	describe("rip", arch_pc(uc));
 	{
 		stack_t cur_ss;
 		sigaltstack(NULL, &cur_ss);
+#ifdef PD_ARM64
+		pd_log("pdlinux:   blocked %lx, altstack flags %d, x0 %llx x1 %llx x16 %llx lr %llx sp %llx\n", *(unsigned long *)&uc->uc_sigmask,
+		        cur_ss.ss_flags, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[16], (unsigned long long)r[30],
+		        (unsigned long long)uc->uc_mcontext.sp);
+#else
 		pd_log("pdlinux:   blocked %lx, altstack flags %d, rax %llx rdi %llx rbx %llx\n", *(unsigned long *)&uc->uc_sigmask,
 		        cur_ss.ss_flags, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBX]);
+#endif
 	}
 	if (fp && ((uintptr_t)fp & 7) == 0 && (uintptr_t)fp > 0x1000 && getenv("PDLINUX_CRASH_CODE")) {
 		const uint8_t *ra = (const uint8_t *)fp[1];
@@ -2851,18 +2933,24 @@ void darwin_syscalls_start(void)
 	sigaddset(&sys, SIGILL);
 	sigaddset(&sys, SIGBUS);
 	sigprocmask(SIG_UNBLOCK, &sys, NULL);
+#ifndef PD_ARM64
 	static char altstack[256 * 1024];
 	stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
+	if (sigaltstack(&ss, NULL) != 0)
+		perror("pdlinux: sigaltstack");
+#endif
 	struct kernel_sigaction ksa = {
+#ifdef PD_ARM64
+		.handler = on_trap,
+#else
 		.handler = on_sigsys,
+#endif
 		// NODEFER: a program's signal handler, run from inside the emulation, traps its own system calls here too
 		.flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER_FLAG | SA_NODEFER,
 		.restorer = pdlinux_restorer,
 		.mask = 0,
 	};
 
-	if (sigaltstack(&ss, NULL) != 0)
-		perror("pdlinux: sigaltstack");
 	struct kernel_sigaction fault = ksa;
 	fault.handler = on_fault;
 	if (getenv("PDLINUX_DUMP")) {
@@ -2870,6 +2958,13 @@ void darwin_syscalls_start(void)
 		sigaction(SIGRTMAX, &da, NULL);
 		dump_on = 1;
 	}
+#ifdef PD_ARM64
+	arch_install_handler(SIGSEGV, &fault);
+	arch_install_handler(SIGBUS, &fault);
+	arch_install_handler(SIGILL, &fault);
+	arch_install_handler(SIGTRAP, &ksa);
+	arch_install_handler(SIGSYS, &ksa);
+#else
 	syscall(SYS_rt_sigaction, SIGSEGV, &fault, NULL, 8);
 	syscall(SYS_rt_sigaction, SIGBUS, &fault, NULL, 8);
 	syscall(SYS_rt_sigaction, SIGILL, &fault, NULL, 8);
@@ -2882,10 +2977,14 @@ void darwin_syscalls_start(void)
 		perror("pdlinux: syscall user dispatch");
 		exit(127);
 	}
+#endif
 }
 
 // the last thing before entering the program: from here on its syscall instructions trap
 void darwin_syscalls_block(void)
 {
+#ifdef PD_ARM64
+	arch_seccomp_net();
+#endif
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_BLOCK;
 }

@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "kevent.h"
 #include "threads.h"
 
@@ -83,20 +84,66 @@ uint32_t darwin_thread_port_tid(uint32_t port)
 // the per-thread state syscall user dispatch needs: a stack for the trap handler and this thread's own selector
 int darwin_thread_trap_setup(void)
 {
+#ifdef PD_ARM64
+	arch_init_thread();
+	return 0;
+#endif
 	stack_t ss = { .ss_size = TRAP_STACK };
 
 	ss.ss_sp = mmap(NULL, TRAP_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (ss.ss_sp == MAP_FAILED || sigaltstack(&ss, NULL) != 0)
 		return -1;
+#ifdef PD_ARM64
+	return 0;
+#else
 	return prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)pdlinux_allowed_start,
 	             (unsigned long)(pdlinux_allowed_end - pdlinux_allowed_start), &dispatch_selector);
+#endif
 }
 
 // the registers a new Darwin thread starts with, loaded by the stub below in this order
 struct entry {
 	uint64_t rdi, rsi, rdx, rcx, r8, r9, rsp, rip;
+#ifdef PD_ARM64
+	uint64_t tp;
+#endif
 };
 void pdlinux_enter_thread(const struct entry *e) __attribute__((noreturn));
+
+void threads_set_entry_regs(ucontext_t *uc, const uint64_t *regs)
+{
+#ifdef PD_ARM64
+	for (int i = 0; i < 6; i++)
+		uc->uc_mcontext.regs[i] = regs[i];
+	uc->uc_mcontext.sp = regs[6];
+	uc->uc_mcontext.pc = regs[7];
+	uc->uc_mcontext.regs[29] = 0;
+#else
+	greg_t *g = uc->uc_mcontext.gregs;
+	g[REG_RDI] = regs[0], g[REG_RSI] = regs[1], g[REG_RDX] = regs[2], g[REG_RCX] = regs[3];
+	g[REG_R8] = regs[4], g[REG_R9] = regs[5], g[REG_RSP] = regs[6], g[REG_RIP] = regs[7];
+	g[REG_RBP] = 0;
+#endif
+}
+
+#ifdef PD_ARM64
+// x0 to x5, sp and pc from the entry record, TPIDR_EL0 to the thread's TSD base; x18 keeps the host's thread pointer
+__asm__(".text\n"
+        ".globl pdlinux_enter_thread\n"
+        "pdlinux_enter_thread:\n"
+        "  mov x9, x0\n"
+        "  ldr x10, [x9, #0x38]\n"
+        "  ldr x11, [x9, #0x40]\n"
+        "  ldr x12, [x9, #0x30]\n"
+        "  ldp x0, x1, [x9, #0x00]\n"
+        "  ldp x2, x3, [x9, #0x10]\n"
+        "  ldp x4, x5, [x9, #0x20]\n"
+        "  mov sp, x12\n"
+        "  mov x29, xzr\n"
+        "  mov x30, xzr\n"
+        "  msr tpidr_el0, x11\n"
+        "  br x10\n");
+#else
 __asm__(".text\n"
         ".globl pdlinux_enter_thread\n"
         "pdlinux_enter_thread:\n"
@@ -111,11 +158,21 @@ __asm__(".text\n"
         "  mov 0x00(%rax), %rdi\n"
         "  xor %ebp, %ebp\n"
         "  jmp *%r11\n");
+#endif
 
 struct start {
 	uint64_t pthread, func, arg, stack, flags;
 	uint32_t port;
 };
+
+static void set_thread_tsd(uint64_t base)
+{
+#ifdef PD_ARM64
+	arch_set_tsd_base(base);
+#else
+	syscall(SYS_arch_prctl, ARCH_SET_GS, base);
+#endif
+}
 
 // a host thread that becomes the Darwin one: registers as the kernel would set them, then libpthread's thread_start
 static void *trampoline(void *p)
@@ -130,10 +187,13 @@ static void *trampoline(void *p)
 		syscall(SYS_exit, 127);
 	// as the kernel does: %gs at the thread's TSD, its port written into the pthread, and the flag saying so
 	if (tsd_offset) {
-		syscall(SYS_arch_prctl, ARCH_SET_GS, s.pthread + tsd_offset);
+		set_thread_tsd(s.pthread + tsd_offset);
 		s.flags |= PTHREAD_START_TSD_BASE_SET;
 	}
 	struct entry e = { s.pthread, port, s.func, s.arg, s.stack, s.flags, s.stack - REDZONE, thread_start };
+#ifdef PD_ARM64
+	e.tp = pd_darwin_tp;
+#endif
 	dispatch_selector = SELECTOR_BLOCK;
 	pdlinux_enter_thread(&e);
 	__builtin_unreachable();
@@ -187,6 +247,7 @@ long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, ui
 	(void)port;
 	if (sem && signal_semaphore)
 		signal_semaphore(sem);
+	PD_THREAD_EXIT();
 	if (size)
 		syscall(SYS_munmap, stack, size);
 	syscall(SYS_exit, 0);
@@ -294,8 +355,11 @@ static void *wq_worker(void *p)
 	wq_stacklow = (uint64_t)mem;
 	wq_self = (uint64_t)mem + WQ_STACK;
 	if (tsd_offset)
-		syscall(SYS_arch_prctl, ARCH_SET_GS, wq_self + tsd_offset);
+		set_thread_tsd(wq_self + tsd_offset);
 	wq_entry(&e, &r);
+#ifdef PD_ARM64
+	e.tp = pd_darwin_tp;
+#endif
 	dispatch_selector = SELECTOR_BLOCK;
 	pdlinux_enter_thread(&e);
 }
@@ -413,7 +477,7 @@ int darwin_workq_park(uint64_t *regs)
 	r.flags |= WQ_FLAG_THREAD_REUSE;
 	struct entry e;
 	wq_entry(&e, &r);
-	memcpy(regs, &e, sizeof(e));
+	memcpy(regs, &e, 8 * sizeof(uint64_t));
 	return 1;
 }
 

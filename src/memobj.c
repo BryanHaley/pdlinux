@@ -20,6 +20,7 @@
 
 #include "machc.h"
 #include "memobj.h"
+#include "vmmap.h"
 
 #define KERN_INVALID_ARGUMENT 4
 #define KERN_NO_SPACE 3
@@ -151,11 +152,12 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 	}
 	if (!(flags & VM_FLAGS_ANYWHERE))
 		mflags |= MAP_FIXED_NOREPLACE;
-	p = mmap(flags & VM_FLAGS_ANYWHERE ? NULL : (void *)*address, (size_t)size, prot & 7, mflags, fd, (off_t)offset);
+	long q = pd_mmap(flags & VM_FLAGS_ANYWHERE ? NULL : (void *)*address, (size_t)size, prot & 7, mflags, fd, (off_t)offset, 0);
 	if (fd >= 0)
 		close(fd);
-	if (p == MAP_FAILED)
-		return errno == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	if (q < 0 && q > -4096)
+		return q == -ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	p = (void *)q;
 	*address = (uint64_t)p;
 	return 0;
 }

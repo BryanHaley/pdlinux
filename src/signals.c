@@ -11,12 +11,20 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "signals.h"
 
 // the selector syscall user dispatch reads, owned by darwin_syscalls.c
 extern __thread volatile char dispatch_selector;
 extern void pdlinux_restorer(void);
 
+// the signals the emulation rides on, never blocked: the system call trap, and on arm64 the brk that stands for svc and
+// the undefined-instruction trap that emulates what the CPU lacks
+#ifdef PD_ARM64
+#define PD_UNBLOCKABLE ((1ull << (SIGSYS - 1)) | (1ull << (SIGTRAP - 1)) | (1ull << (SIGILL - 1)))
+#else
+#define PD_UNBLOCKABLE (1ull << (SIGSYS - 1))
+#endif
 #define SELECTOR_ALLOW 0
 #define SELECTOR_BLOCK 1
 
@@ -48,7 +56,7 @@ static uint64_t mask_to_linux(uint32_t m)
 	for (int d = 1; d < 32; d++)
 		if ((m & (1u << (d - 1))) && to_linux[d])
 			out |= 1ull << (to_linux[d] - 1);
-	return out & ~(1ull << (SIGSYS - 1));
+	return out & ~PD_UNBLOCKABLE;
 }
 
 static uint32_t mask_to_darwin(uint64_t m)
@@ -112,6 +120,85 @@ struct darwin_ucontext {
 	uint64_t link, mcsize, mcontext;
 };
 
+#ifdef PD_ARM64
+// Darwin's arm64 mcontext: exception state, thread state (x0-x28, fp, lr, sp, pc, cpsr) and NEON state
+struct darwin_mcontext {
+	uint64_t far;
+	uint32_t esr, exception;
+	uint64_t x[29], fp, lr, sp, pc;
+	uint32_t cpsr, flags;
+	uint8_t v[32][16];
+	uint32_t fpsr, fpcr;
+} __attribute__((packed));
+
+// the handler runs with x29 on a two-word record of the interrupted frame, so a frame-pointer walk goes on from the
+// handler into the code that was interrupted, TPIDR_EL0 holds the program's TSD base while it runs
+void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t tp, uint64_t newsp);
+__asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,%function\npdlinux_call_handler:\n"
+        "	stp x29, x30, [sp, #-32]!\n	str x19, [sp, #16]\n	mov x19, sp\n"
+        "	mov x9, x0\n	mov x0, x1\n	mov x1, x2\n	mov x2, x3\n	mov x29, x4\n"
+        "	cbz x6, 1f\n	mov sp, x6\n"
+        "1:	msr tpidr_el0, x5\n	blr x9\n"
+        "	mov sp, x19\n	mov x10, sp\n	and x10, x10, #~0x3ffff\n	ldr x10, [x10]\n	msr tpidr_el0, x10\n"
+        "	ldr x19, [sp, #16]\n	ldp x29, x30, [sp], #32\n	ret\n"
+        ".size pdlinux_call_handler,.-pdlinux_call_handler\n");
+
+static struct fpsimd_context *find_fpsimd(ucontext_t *lc)
+{
+	uint8_t *p = lc->uc_mcontext.__reserved;
+
+	for (int n = 0; n < 8; n++) {
+		struct _aarch64_ctx *h = (struct _aarch64_ctx *)p;
+
+		if (h->magic == 0 || p + h->size > lc->uc_mcontext.__reserved + sizeof(lc->uc_mcontext.__reserved))
+			return NULL;
+		if (h->magic == FPSIMD_MAGIC)
+			return (struct fpsimd_context *)p;
+		p += h->size;
+	}
+	return NULL;
+}
+
+static void mcontext_out(ucontext_t *lc, siginfo_t *si, struct darwin_mcontext *d)
+{
+	struct fpsimd_context *fp = find_fpsimd(lc);
+
+	memset(d, 0, sizeof(*d));
+	d->far = (uint64_t)si->si_addr;
+	for (int i = 0; i < 29; i++)
+		d->x[i] = lc->uc_mcontext.regs[i];
+	d->fp = lc->uc_mcontext.regs[29];
+	d->lr = lc->uc_mcontext.regs[30];
+	d->sp = lc->uc_mcontext.sp;
+	d->pc = lc->uc_mcontext.pc;
+	d->cpsr = (uint32_t)lc->uc_mcontext.pstate;
+	if (fp) {
+		memcpy(d->v, fp->vregs, sizeof(d->v));
+		d->fpsr = fp->fpsr;
+		d->fpcr = fp->fpcr;
+	}
+}
+
+static void mcontext_in(ucontext_t *lc, const struct darwin_mcontext *d)
+{
+	struct fpsimd_context *fp = find_fpsimd(lc);
+
+	// x18 is the host's thread pointer while the program runs and is not the program's to change
+	for (int i = 0; i < 29; i++)
+		if (i != 18)
+			lc->uc_mcontext.regs[i] = d->x[i];
+	lc->uc_mcontext.regs[29] = d->fp;
+	lc->uc_mcontext.regs[30] = d->lr;
+	lc->uc_mcontext.sp = d->sp;
+	lc->uc_mcontext.pc = d->pc;
+	lc->uc_mcontext.pstate = (lc->uc_mcontext.pstate & ~0xf0000000ul) | (d->cpsr & 0xf0000000u);
+	if (fp) {
+		memcpy(fp->vregs, d->v, sizeof(d->v));
+		fp->fpsr = d->fpsr;
+		fp->fpcr = d->fpcr;
+	}
+}
+#else
 struct darwin_mcontext {
 	uint16_t trapno, cpu;
 	uint32_t err;
@@ -130,24 +217,47 @@ __asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,@functio
         "	push %rbp\n	mov %rdi, %rax\n	mov %rsi, %rdi\n	mov %rdx, %rsi\n	mov %rcx, %rdx\n	mov %r8, %rbp\n"
         "	call *%rax\n	pop %rbp\n	ret\n.size pdlinux_call_handler,.-pdlinux_call_handler\n");
 
+#endif
+
 // every caught signal comes here first, then runs the program's handler with its system calls trapping again
+#ifdef PD_ARM64
+struct app_ss { uint64_t sp, size; int32_t flags; };
+extern __thread struct app_ss pd_app_ss;
+#endif
 static void deliver(int lsig, siginfo_t *si, void *ctx)
 {
+#ifndef PD_ARM64
 	char saved = dispatch_selector;
+	greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs;
+#endif
 	struct darwin_siginfo info;
 	struct darwin_ucontext duc;
 	struct darwin_mcontext dmc;
 	void *fake[2];
 	ucontext_t *lc = ctx;
-	greg_t *g = lc->uc_mcontext.gregs;
 
+#ifdef PD_ARM64
+	if (lsig == SIGTRAP && arch_trap_syscall(lsig, si, lc, pdlinux_trap_entry))
+		return;
+	if (lsig == SIGILL && arch_emulate_ill(lc))
+		return;
+#else
 	dispatch_selector = SELECTOR_ALLOW;
+#endif
 	init_tables();
 	int dsig = to_darwin[lsig];
 	if (dsig > 0 && dsig < 32)
 		__atomic_add_fetch(&arrivals[dsig], 1, __ATOMIC_SEQ_CST);
 	if (dsig <= 0 || dsig >= 32 || actions[dsig].handler <= 1) {
+#ifndef PD_ARM64
 		dispatch_selector = saved;
+#else
+		// ignored or default after the program set it: the signals the emulation owns must stay installed, so it is done here
+		if (actions[dsig].handler == 0 && (lsig == SIGILL || lsig == SIGTRAP || lsig == SIGSEGV || lsig == SIGBUS)) {
+			struct kernel_sigaction dfl = { 0 };
+			syscall(SYS_rt_sigaction, lsig, &dfl, NULL, 8);
+		}
+#endif
 		return;
 	}
 	memset(&info, 0, sizeof(info));
@@ -159,6 +269,11 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	info.status = si->si_status;
 	info.addr = (uint64_t)si->si_addr;
 
+#ifdef PD_ARM64
+	mcontext_out(lc, si, &dmc);
+	fake[0] = (void *)lc->uc_mcontext.regs[29];
+	fake[1] = (void *)lc->uc_mcontext.pc;
+#else
 	memset(&dmc, 0, sizeof(dmc));
 	dmc.trapno = (uint16_t)g[REG_TRAPNO];
 	dmc.err = (uint32_t)g[REG_ERR];
@@ -168,30 +283,74 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	dmc.ss[18] = (uint64_t)g[REG_CSGSFS] & 0xffff;
 	if (lc->uc_mcontext.fpregs)
 		memcpy(dmc.fs + 8, lc->uc_mcontext.fpregs, 512);
+	fake[0] = (void *)g[REG_RBP];
+	fake[1] = (void *)g[REG_RIP];
+#endif
 	memset(&duc, 0, sizeof(duc));
 	duc.sigmask = mask_to_darwin(*(uint64_t *)&lc->uc_sigmask);
 	uint32_t sigmask_in = duc.sigmask;
+#ifdef PD_ARM64
+	uint64_t newsp = 0;
+	{
+		uint64_t isp = lc->uc_mcontext.sp;
+		int inside = pd_app_ss.sp && isp >= pd_app_ss.sp && isp < pd_app_ss.sp + pd_app_ss.size;
+		int on_host = (isp & ~(uint64_t)0x3ffff) == ((uint64_t)&info & ~(uint64_t)0x3ffff);
+
+		duc.stack_sp = pd_app_ss.sp;
+		duc.stack_size = pd_app_ss.size;
+		duc.stack_flags = inside ? 1 : pd_app_ss.flags;
+		if ((actions[dsig].flags & D_SA_ONSTACK) && !(pd_app_ss.flags & 4) && !inside)
+			newsp = (pd_app_ss.sp + pd_app_ss.size) & ~15ull;
+		else if (!on_host)
+			newsp = (isp - 256) & ~15ull; // under the interrupted frame, where the system would have put the handler
+		if (newsp) {
+			// the record that links the handler's frame to the interrupted one sits on the handler's stack too
+			// (stack walkers keep to one stack), growing downward from the handler's stack pointer
+			newsp -= 16;
+			((uint64_t *)newsp)[0] = lc->uc_mcontext.regs[29];
+			((uint64_t *)newsp)[1] = lc->uc_mcontext.pc;
+			fake[0] = (void *)newsp;
+			newsp -= 16;
+		}
+	}
+#else
 	duc.stack_sp = (uint64_t)lc->uc_stack.ss_sp;
 	duc.stack_size = lc->uc_stack.ss_size;
 	duc.stack_flags = (lc->uc_stack.ss_flags & SS_ONSTACK) ? 1 : (lc->uc_stack.ss_flags & SS_DISABLE) ? 4 : 0;
+#endif
 	duc.mcsize = sizeof(dmc);
 	duc.mcontext = (uint64_t)&dmc;
-	fake[0] = (void *)g[REG_RBP];
-	fake[1] = (void *)g[REG_RIP];
+#ifdef PD_ARM64
+	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
+#else
 	dispatch_selector = SELECTOR_BLOCK;
 	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake);
 	dispatch_selector = SELECTOR_ALLOW;
+#endif
 
 	// what the handler changed goes back into the frame the kernel resumes from: registers, floats, the mask
+#ifdef PD_ARM64
+	mcontext_in(lc, &dmc);
+#else
 	for (int i = 0; i < 18; i++)
 		g[reg_of[i]] = (greg_t)dmc.ss[i];
 	if (lc->uc_mcontext.fpregs)
 		memcpy(lc->uc_mcontext.fpregs, dmc.fs + 8, 512);
+#endif
 	uint64_t *km = (uint64_t *)&lc->uc_sigmask;
 	if (duc.sigmask != sigmask_in)
-		*km = (*km & (1ull << (SIGSYS - 1))) | mask_to_linux(duc.sigmask);
+		*km = (*km & PD_UNBLOCKABLE) | mask_to_linux(duc.sigmask);
+#ifndef PD_ARM64
 	dispatch_selector = saved;
+#endif
 }
+
+#ifdef PD_ARM64
+void signals_chain(int sig, siginfo_t *si, void *ctx)
+{
+	deliver(sig, si, ctx);
+}
+#endif
 
 long darwin_sigaction(int sig, const void *nsa, void *osa)
 {
@@ -217,6 +376,12 @@ long darwin_sigaction(int sig, const void *nsa, void *osa)
 	if (!lsig || lsig == SIGSYS)
 		return 0;
 	struct kernel_sigaction ksa = { 0 };
+#ifdef PD_ARM64
+	// the emulation's own signals stay with the base handler, which does what the program asked for after its work
+	if ((lsig == SIGILL || lsig == SIGTRAP) && n->handler <= 1)
+		ksa.handler = (void *)deliver;
+	else
+#endif
 	if (n->handler == 1 && observed[sig])
 		ksa.handler = (void *)deliver; // ignored, but a kqueue still counts it
 	else if (n->handler <= 1)
@@ -238,9 +403,19 @@ long darwin_sigaction(int sig, const void *nsa, void *osa)
 		ksa.flags |= SA_NOCLDWAIT;
 	ksa.restorer = pdlinux_restorer;
 	ksa.mask = mask_to_linux(n->mask);
+#ifdef PD_ARM64
+	if (ksa.handler == (void *)deliver)
+		ksa.flags |= SA_SIGINFO | SA_ONSTACK;
+	// the emulation's own traps nest inside a handler for these
+	if (lsig == SIGILL || lsig == SIGTRAP)
+		ksa.flags |= SA_NODEFER;
+	arch_install_handler(lsig, &ksa);
+	return 0;
+#else
 	if (syscall(SYS_rt_sigaction, lsig, &ksa, NULL, 8) != 0)
 		return -errno;
 	return 0;
+#endif
 }
 
 // a kqueue watches a signal: an ignored one must still arrive, so it gets the counting handler
@@ -258,7 +433,11 @@ void darwin_signal_observe(int sig)
 	ksa.handler = (void *)deliver;
 	ksa.flags = L_SA_RESTORER | SA_SIGINFO | SA_RESTART;
 	ksa.restorer = pdlinux_restorer;
+#ifdef PD_ARM64
+	arch_install_handler(lsig, &ksa);
+#else
 	syscall(SYS_rt_sigaction, lsig, &ksa, NULL, 8);
+#endif
 }
 
 uint64_t darwin_signal_count(int sig)
@@ -318,6 +497,29 @@ long darwin_sigpending(uint32_t *set)
 }
 
 // Darwin's stack_t is sp, size, flags; Linux's is sp, flags, size. SS_ONSTACK is 1 on both, SS_DISABLE 4 and 2
+#ifdef PD_ARM64
+// the host's signal stack is the emulation's own and never changes: the program's stack is kept here and used for
+// the handlers that ask for it
+__thread struct app_ss pd_app_ss = { 0, 0, 4 };
+
+long darwin_sigaltstack(const void *ss, void *oss)
+{
+	struct { uint64_t sp, size; int32_t flags; } const *d = ss;
+
+	if (oss) {
+		struct app_ss *o = oss;
+		*o = pd_app_ss;
+	}
+	if (d) {
+		if (!(d->flags & 4) && d->size < 8192)
+			return -ENOMEM;
+		pd_app_ss.sp = d->sp;
+		pd_app_ss.size = d->size;
+		pd_app_ss.flags = (d->flags & 4) ? 4 : 0;
+	}
+	return 0;
+}
+#else
 long darwin_sigaltstack(const void *ss, void *oss)
 {
 	struct { uint64_t sp, size; int32_t flags; } const *d = ss;
@@ -338,3 +540,4 @@ long darwin_sigaltstack(const void *ss, void *oss)
 	}
 	return 0;
 }
+#endif

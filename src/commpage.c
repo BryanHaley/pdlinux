@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
 #define _GNU_SOURCE
+#include "arch.h"
+#ifndef PD_ARM64
 #include <cpuid.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,11 +13,70 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef PD_ARM64
 #include <x86intrin.h>
+#endif
 
 #include "darwin_syscalls.h"
 #include "commpage.h"
 
+#ifdef PD_ARM64
+// offsets from xnu's osfmk/arm/cpu_capabilities.h: a 16 KiB page at the top of the first 64 GiB and a read-only one below it
+#define COMMPAGE_BASE 0x0000000FFFFFC000ULL
+#define COMMPAGE_RO_BASE 0x0000000FFFFF4000ULL
+#define COMMPAGE_SIZE 0x4000
+#define OFF_SIGNATURE 0x000
+#define OFF_CPU_CAPABILITIES64 0x010
+#define OFF_VERSION 0x01e
+#define OFF_CPU_CAPABILITIES 0x020
+#define OFF_NCPUS 0x022
+#define OFF_USER_PAGE_SHIFT_32 0x024
+#define OFF_USER_PAGE_SHIFT_64 0x025
+#define OFF_CACHE_LINESIZE 0x026
+#define OFF_CPU_CLUSTERS 0x02f
+#define OFF_ACTIVE_CPUS 0x034
+#define OFF_PHYSICAL_CPUS 0x035
+#define OFF_LOGICAL_CPUS 0x036
+#define OFF_KERNEL_PAGE_SHIFT 0x037
+#define OFF_MEMORY_SIZE 0x038
+#define OFF_USER_TIMEBASE 0x090
+#define OFF_APPROX_TIME_SUPPORTED 0x0c8
+#define COMMPAGE_VERSION 3
+
+static void fill_page(uint8_t *page, long ncpus, uint64_t memory)
+{
+	memcpy(page + OFF_SIGNATURE, "commpage 64-bit", 16);
+	*(uint16_t *)(page + OFF_VERSION) = COMMPAGE_VERSION;
+	page[OFF_NCPUS] = (uint8_t)(ncpus > 255 ? 255 : ncpus);
+	page[OFF_USER_PAGE_SHIFT_32] = page[OFF_USER_PAGE_SHIFT_64] = page[OFF_KERNEL_PAGE_SHIFT] = 14;
+	*(uint16_t *)(page + OFF_CACHE_LINESIZE) = 64;
+	page[OFF_CPU_CLUSTERS] = 1;
+	page[OFF_ACTIVE_CPUS] = page[OFF_PHYSICAL_CPUS] = page[OFF_LOGICAL_CPUS] = page[OFF_NCPUS];
+	*(uint64_t *)(page + OFF_MEMORY_SIZE) = memory;
+	// no user timebase: mach_absolute_time traps and the answer is nanoseconds, as on x86
+	page[OFF_USER_TIMEBASE] = 0;
+	page[OFF_APPROX_TIME_SUPPORTED] = 0;
+}
+
+void commpage_map(void)
+{
+	long ncpus = pdlinux_cpus();
+	uint64_t memory = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+	uint64_t bases[2] = { COMMPAGE_BASE, COMMPAGE_RO_BASE };
+
+	for (int i = 0; i < 2; i++) {
+		uint8_t *page = mmap((void *)bases[i], COMMPAGE_SIZE, PROT_READ | PROT_WRITE,
+		                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+		if (page == MAP_FAILED || (uint64_t)page != bases[i]) {
+			pd_log("pdlinux: cannot map the commpage at %llx\n", (unsigned long long)bases[i]);
+			return;
+		}
+		fill_page(page, ncpus, memory);
+		mprotect(page, COMMPAGE_SIZE, PROT_READ);
+	}
+}
+#else
 // offsets and bits from xnu's osfmk/i386/cpu_capabilities.h
 #define COMMPAGE_BASE 0x7fffffe00000ULL
 #define COMMPAGE_SIZE 0x2000
@@ -146,6 +208,8 @@ void commpage_map(void)
 	// read-only to the program, as on macOS
 	mprotect(page, COMMPAGE_SIZE, PROT_READ);
 }
+
+#endif
 
 // the CPU count the program is told: the host's, or PDLINUX_CPUS for testing
 long pdlinux_cpus(void)

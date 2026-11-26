@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "darwin_syscalls.h"
 #include "kevent.h"
 #include "machc.h"
@@ -575,6 +576,7 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 // the engine: waits for the next deadline or a change, hands ready events to kevent workers in batches
 static void *engine(void *unused)
 {
+	PD_THREAD_INIT();
 	struct kevent_qos_s batch[16];
 
 	(void)unused;

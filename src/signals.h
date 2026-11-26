@@ -4,6 +4,7 @@
 #ifndef PDLINUX_SIGNALS_H
 #define PDLINUX_SIGNALS_H
 
+#include <signal.h>
 #include <stdint.h>
 
 int darwin_signal_to_linux(int sig);
@@ -14,6 +15,7 @@ long darwin_sigprocmask(int how, const uint32_t *set, uint32_t *oset);
 long darwin_sigsuspend(uint32_t mask);
 long darwin_sigwait(const uint32_t *set, int *sig);
 long darwin_sigpending(uint32_t *set);
+void signals_chain(int sig, siginfo_t *si, void *ctx);
 long darwin_sigaltstack(const void *ss, void *oss);
 
 #endif
