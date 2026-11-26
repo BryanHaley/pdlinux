@@ -4,6 +4,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1037,6 +1038,29 @@ void machd_path(char *buf, size_t size)
 		snprintf(buf, size, "/tmp/pdlinux-machd-%d.sock", (int)getuid());
 }
 
+// the broker's own log, beside its socket: how it started and why it ended
+static char log_path[300];
+
+static void log_end(const char *what, int sig)
+{
+	char line[200];
+	int n = snprintf(line, sizeof(line), "pdlinux-machd %d: %s %d\n", (int)getpid(), what, sig);
+	int fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+
+	if (fd >= 0) {
+		if (write(fd, line, (size_t)n) < 0)
+			n = 0;
+		close(fd);
+	}
+}
+
+static void on_fatal(int sig)
+{
+	log_end("killed by signal", sig);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
 // the broker's loop; it exits once it has had clients and the last one is gone
 int machd_main(const char *given)
 {
@@ -1045,7 +1069,7 @@ int machd_main(const char *given)
 	static struct pollfd pfds[MAX_CONNS];
 	static uint8_t payload[MACHD_MAX_WIRE];
 	int npfds = 0, had_clients = 0;
-	uint64_t last_reap = 0;
+	uint64_t last_reap = 0, idle_since = 0;
 
 	signal(SIGPIPE, SIG_IGN);
 	btrace = getenv("PDLINUX_MACHD_TRACE") != NULL;
@@ -1063,6 +1087,25 @@ int machd_main(const char *given)
 		return 1;
 	}
 	chmod(path, 0600);
+	snprintf(log_path, sizeof(log_path), "%s.log", path);
+	{
+		char pidpath[300];
+		snprintf(pidpath, sizeof(pidpath), "%s.pid", path);
+		FILE *pf = fopen(pidpath, "w");
+		if (pf) {
+			fprintf(pf, "%d\n", (int)getpid());
+			fclose(pf);
+		}
+		int lfd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+		if (lfd >= 0) {
+			dup2(lfd, 2);
+			close(lfd);
+		}
+		int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL, SIGTERM, SIGHUP, SIGINT, SIGQUIT };
+		for (size_t k = 0; k < sizeof(sigs) / sizeof(sigs[0]); k++)
+			signal(sigs[k], on_fatal);
+		log_end("started, socket", 0);
+	}
 	pfds[npfds++] = (struct pollfd){ ls, POLLIN, 0 };
 	for (;;) {
 		int timeout = -1;
@@ -1073,8 +1116,14 @@ int machd_main(const char *given)
 				if (timeout < 0 || left < timeout)
 					timeout = left;
 			}
-		if (had_clients && npfds == 1)
-			break;
+		// the last client gone: wait a little, a process between two connections comes back
+		if (had_clients && npfds == 1) {
+			if (!idle_since)
+				idle_since = now ? now : 1;
+			else if (now - idle_since > 3000)
+				break;
+		} else
+			idle_since = 0;
 		if (timeout < 0 || timeout > 2000)
 			timeout = 2000;
 		poll(pfds, (nfds_t)npfds, timeout);
@@ -1111,5 +1160,6 @@ int machd_main(const char *given)
 		}
 	}
 	unlink(path);
+	log_end("exits, every client is gone, status", 0);
 	return 0;
 }

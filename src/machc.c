@@ -46,6 +46,15 @@ uint32_t machc_task(void)
 }
 
 // the broker runs as this same binary with --machd, started by whichever process needs it first
+static int ever_connected;
+
+// the broker is gone for good: its tasks and ports died with it, so this process ends, with one line in the log
+static void broker_gone(void)
+{
+	pd_log("pdlinux: [%d] the Mach broker is gone, exiting\n", (int)getpid());
+	syscall(SYS_exit_group, 70);
+}
+
 static int open_socket(void)
 {
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
@@ -57,9 +66,14 @@ static int open_socket(void)
 		int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		if (fd < 0)
 			return -1;
-		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0)
+		if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+			ever_connected = 1;
 			return fd;
+		}
 		close(fd);
+		// only the first process starts the broker: after that a missing one stays missing, a new one has no state
+		if (ever_connected || exec_task)
+			return -1;
 		if (attempt == 0) {
 			char self[1024];
 			ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
@@ -93,14 +107,20 @@ static int call_on(int fd, uint32_t op, const void *a, uint32_t alen, const void
 	struct iovec v[3] = { { &rq, sizeof(rq) }, { (void *)a, alen }, { (void *)b, blen } };
 	struct machd_reply r;
 
-	if (writev(fd, v, 3) != (ssize_t)(sizeof(rq) + alen + blen))
+	errno = 0;
+	if (sendmsg(fd, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 3 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + alen + blen))
 		return -1;
-	if (recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r))
+	if (recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r)) {
+		if (errno == 0 || errno == EAGAIN)
+			errno = ECONNRESET;
 		return -1;
+	}
 	if (r.len > outmax)
 		return -1;
-	if (r.len && recv(fd, out, r.len, MSG_WAITALL) != (ssize_t)r.len)
+	if (r.len && recv(fd, out, r.len, MSG_WAITALL) != (ssize_t)r.len) {
+		errno = ECONNRESET;
 		return -1;
+	}
 	if (outlen)
 		*outlen = r.len;
 	return r.status;
@@ -115,7 +135,7 @@ static int connection(void)
 		close(conn);
 	conn = open_socket();
 	if (conn < 0) {
-		pd_log("pdlinux: cannot reach the Mach broker (errno %d)\n", errno);
+		broker_gone();
 		return -1;
 	}
 	pthread_mutex_lock(&init_lock);
@@ -145,6 +165,8 @@ static int connection(void)
 	uint32_t args[2] = { task_id, (uint32_t)getpid() };
 	int attach = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL);
 	if (attach != 0) {
+		if (attach < 0)
+			broker_gone();
 		pd_log("pdlinux: the Mach broker refused a thread of task %u (%d)\n", task_id, attach);
 		return -1;
 	}
@@ -180,9 +202,14 @@ static int simple(uint32_t op, const uint32_t *args, int n, uint32_t *out)
 		return MACHD_KERN_RESOURCE_SHORTAGE;
 	}
 	int r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len);
-	if (r < 0)
-		pd_log("pdlinux: Mach broker call %u failed on fd %d (errno %d)\n", op, fd, errno);
-	else if (r == MACHD_KERN_RESOURCE_SHORTAGE)
+	// a dropped connection: attach again once, the broker has to be the same one
+	if (r < 0 && errno != EINTR) {
+		close(conn);
+		conn = -1;
+		if ((fd = connection()) < 0 || (r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len)) < 0)
+			broker_gone();
+	}
+	if (r == MACHD_KERN_RESOURCE_SHORTAGE)
 		pd_log("pdlinux: Mach broker call %u: resource shortage\n", op);
 	return r < 0 ? MACHD_KERN_RESOURCE_SHORTAGE : r;
 }
@@ -300,8 +327,12 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 	struct machd_request rq = { MACHD_SEND, total };
 	struct machd_reply r;
 	struct iovec v[2] = { { &rq, sizeof(rq) }, { w, total } };
-	if (writev(fd, v, 2) != (ssize_t)(sizeof(rq) + total) || recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r))
+	errno = 0;
+	if (sendmsg(fd, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 2 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + total) || recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r)) {
+		if (errno != EINTR)
+			broker_gone();
 		return MACHD_SEND_INVALID_DEST;
+	}
 	return r.status;
 }
 
@@ -321,8 +352,8 @@ int machc_recv(uint32_t name, void *out, uint32_t max, int32_t timeout_ms, uint3
 	if (r < 0 && errno != EINTR) {
 		close(conn);
 		conn = -1;
-		if ((fd = connection()) >= 0)
-			r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len);
+		if ((fd = connection()) < 0 || (r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len)) < 0)
+			broker_gone();
 	}
 	if (r == MACHD_RCV_TOO_LARGE) {
 		if (large && max >= sizeof(struct header))

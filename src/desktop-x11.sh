@@ -51,13 +51,16 @@ stop() {
 			p=${e#/proc/}; kill -9 "${p%/environ}" 2>/dev/null
 		fi
 	done 2>/dev/null
-	# the Mach broker is a daemon of its own with an empty environment: it is named by its socket
-	for c in /proc/[0-9]*/cmdline; do
-		if tr '\0' ' ' < "$c" 2>/dev/null | grep -qx ".*pdlinux --machd $run/pdlinux-machd.sock "; then
-			p=${c#/proc/}; kill -9 "${p%/cmdline}" 2>/dev/null
-		fi
-	done 2>/dev/null
-	rm -f $pids /dev/shm/pdlinux.$(id -u).*
+	# the Mach broker is a daemon of its own with an empty environment: this run's is named by its pid file and socket
+	if [ -r $run/pdlinux-machd.sock.pid ]; then
+		p=$(cat $run/pdlinux-machd.sock.pid)
+		case $p in ''|*[!0-9]*) ;; *)
+			if [ -r /proc/$p/cmdline ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -qxF "$(readlink /proc/$p/exe 2>/dev/null) --machd $run/pdlinux-machd.sock "; then
+				kill -9 $p 2>/dev/null
+			fi;;
+		esac
+	fi
+	rm -f $pids $run/pdlinux-machd.sock $run/pdlinux-machd.sock.pid /dev/shm/pdlinux.$(id -u).*
 }
 
 case ${1:-} in

@@ -47,10 +47,21 @@ long pdlinux_drm_ioctl(int fd, unsigned long req, void *arg)
 
 	if (!drm_group(r) || (r & ~(D_IOC_IN | D_IOC_OUT | D_IOC_VOID | (D_IOCPARM_MASK << 16) | 0xffff)))
 		return -ENOTTY;
+	// PRIME_HANDLE_TO_FD takes open flags, Darwin's O_CLOEXEC is not Linux's
+	if ((r & 0xffff) == (('d' << 8) | 0x2d) && arg != NULL) {
+		uint32_t *flags = (uint32_t *)arg + 1;
+
+		if (*flags & 0x1000000u)
+			*flags = (*flags & ~0x1000000u) | 0x80000u;
+	}
+	if (trace < 0)
+		trace = getenv("PDLINUX_DRM_TRACE") ? atoi(getenv("PDLINUX_DRM_TRACE")) : 0;
+	if (trace > 1)
+		fprintf(stderr, "pdlinux: drm ioctl %c 0x%02x enter\n", (r >> 8) & 0xff, r & 0xff);
 	ret = syscall(SYS_ioctl, fd, linux_request(r), arg);
 	ret = ret == -1 ? -errno : ret;
 	if (trace < 0)
-		trace = getenv("PDLINUX_DRM_TRACE") != NULL;
+		trace = getenv("PDLINUX_DRM_TRACE") ? atoi(getenv("PDLINUX_DRM_TRACE")) : 0;
 	if (trace)
 		fprintf(stderr, "pdlinux: drm ioctl %c 0x%02x size %u -> %ld\n", (r >> 8) & 0xff, r & 0xff, (r >> 16) & D_IOCPARM_MASK, ret);
 	return ret;

@@ -1146,7 +1146,11 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 		return 0;
 	}
 	// code-signature registration and caching hints: nothing here checks signatures
-	case 48: case 59: case 61: case 97: case 98: case 99:
+	case 97: // F_ADDFILESIGS_RETURN: the signed length comes back in fs_file_start, taken to reach the blob
+		if (arg)
+			((uint64_t *)arg)[0] = (uint64_t)((void **)arg)[1];
+		return 0;
+	case 48: case 59: case 61: case 98: case 99:
 		return 0;
 	default:
 		pd_log("pdlinux: fcntl command %ld not emulated yet\n", cmd);
@@ -1160,12 +1164,19 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 #define ULOCK_BUCKETS 1024
 static _Atomic int ulock_waiters[ULOCK_BUCKETS];
 
-static long ulock_wait(long addr, long value, struct timespec *ts)
+// the shared forms (3 and 6) wait on memory another process maps, an X server's fence for one, so the futex
+// is not the private one
+static int ulock_shared(long op)
+{
+	return (op & 0xff) == 3 || (op & 0xff) == 6;
+}
+
+static long ulock_wait(long op, long addr, long value, struct timespec *ts)
 {
 	_Atomic int *n = &ulock_waiters[(addr >> 2) % ULOCK_BUCKETS];
 
 	atomic_fetch_add(n, 1);
-	long r = raw(SYS_futex, addr, FUTEX_WAIT_PRIVATE, value, ts ? (long)ts : 0, 0, 0);
+	long r = raw(SYS_futex, addr, ulock_shared(op) ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE, value, ts ? (long)ts : 0, 0, 0);
 	int others = atomic_fetch_sub(n, 1) - 1;
 	if (r == -EAGAIN || r == 0)
 		return others;
@@ -1175,16 +1186,20 @@ static long ulock_wait(long addr, long value, struct timespec *ts)
 static long ulock(long number, long *a)
 {
 	// __ulock_wait2(op, addr, value, timeout in ns, value2): the same wait with a finer timeout
+	// a timeout past 2^62 is a wait with no end, a deadline that overflowed on the way down: as a signed time it
+	// would be negative and the futex would refuse it
 	if (number == 544) {
-		struct timespec ts = { a[3] / 1000000000, a[3] % 1000000000 };
-		return ulock_wait(a[1], a[2], a[3] ? &ts : NULL);
+		uint64_t t = (uint64_t)a[3];
+		struct timespec ts = { t / 1000000000, t % 1000000000 };
+		return ulock_wait(a[0], a[1], a[2], t && t < (1ull << 62) ? &ts : NULL);
 	}
 	if (number == 515) {
-		struct timespec ts = { a[3] / 1000000, (a[3] % 1000000) * 1000 };
-		return ulock_wait(a[1], a[2], a[3] ? &ts : NULL);
+		uint64_t t = (uint64_t)a[3];
+		struct timespec ts = { t / 1000000, (t % 1000000) * 1000 };
+		return ulock_wait(a[0], a[1], a[2], t && t < (1ull << 62) ? &ts : NULL);
 	}
 	// ULF_WAKE_ALL is 0x100 in the op
-	long r = raw(SYS_futex, a[1], FUTEX_WAKE_PRIVATE, (a[0] & 0x100) ? 0x7fffffff : 1, 0, 0, 0);
+	long r = raw(SYS_futex, a[1], ulock_shared(a[0]) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, (a[0] & 0x100) ? 0x7fffffff : 1, 0, 0, 0);
 	return r == 0 ? -ENOENT : 0;
 }
 
@@ -1300,7 +1315,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 57: // symlink(target, path): the target is stored as given, the link goes under the root
 		return raw(SYS_symlink, a[0], (long)rooted((const char *)a[1], buf, sizeof(buf)), 0, 0, 0, 0);
-	case 15: // mknod(path, mode, dev): FIFOs and plain files; device nodes are the host's business
+	case 15: return raw(SYS_chmod, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1] & 07777, 0, 0, 0, 0); // chmod
+	case 14: // mknod(path, mode, dev): FIFOs and plain files; device nodes are the host's business
 		if ((a[1] & 0170000) != 0010000 && (a[1] & 0170000) != 0100000 && (a[1] & 0170000) != 0)
 			return -EPERM;
 		return raw(SYS_mknodat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
@@ -1348,8 +1364,16 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
 	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
 	case 95: case 408: return raw(SYS_fsync, a[0], 0, 0, 0, 0, 0);
-	case 138: return raw(SYS_utimes, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0, 0);
-	case 139: return raw(SYS_futimesat, a[0], 0, a[1], 0, 0, 0);
+	case 138: case 139: { // utimes, futimes: Darwin's timeval is a long and an int, with the int's upper half unset
+		struct timeval tv[2];
+		const int64_t *in = (const int64_t *)a[1];
+		if (in)
+			for (int i = 0; i < 2; i++)
+				tv[i] = (struct timeval){ in[i * 2], (int32_t)in[i * 2 + 1] };
+		if (number == 138)
+			return raw(SYS_utimes, (long)rooted((const char *)a[0], buf, sizeof(buf)), in ? (long)tv : 0, 0, 0, 0, 0);
+		return raw(SYS_futimesat, a[0], 0, in ? (long)tv : 0, 0, 0, 0);
+	}
 	case 234 ... 241: return darwin_xattr(number, a, buf, sizeof(buf));
 	case 169: case 170: // csops: no code-signing flags, any status buffer reads back zeroed
 		if (a[2] && a[3] > 0)
@@ -1633,7 +1657,18 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		}
 		return 0;
 	}
-	case 381: return -ENOSYS; // __mac_syscall: no MAC policies here
+	case 381: { // __mac_syscall: dyld asks AMFI (call 90) what a process may do, everything is allowed, nothing is quarantined
+		const char *policy = (const char *)a[0];
+		if (policy && !strcmp(policy, "AMFI") && (int)a[1] == 90) {
+			uint64_t *args = (uint64_t *)a[2];
+			if (args && args[1])
+				*(uint64_t *)args[1] = ~0ull;
+			return 0;
+		}
+		if (policy && !strcmp(policy, "Quarantine"))
+			return 0;
+		return -ENOSYS;
+	}
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read
 	case 347: return darwin_getfsstat((char *)a[0], a[1]);
 	case 426: return darwin_getfsstat((char *)a[0], a[1]);
@@ -1895,6 +1930,7 @@ static void record_call(long cls, long number, long result)
 	recent_traps[slot].result = result;
 }
 
+static int dump_on;
 static __thread ucontext_t *in_call; // the trap the thread is inside, for PDLINUX_DUMP
 
 static void on_sigsys(int sig, siginfo_t *si, void *ctx)
@@ -1911,6 +1947,11 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 
 	(void)sig;
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+	// the dump signal has to reach a thread that waits in a call, whatever the program blocks
+	if (dump_on) {
+		uint64_t rt = 1ull << (SIGRTMAX - 1);
+		syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &rt, NULL, 8);
+	}
 	if (trace)
 		pd_log("pdlinux: [%d] %s %ld (%lx, %lx, %lx, %lx, %lx, %lx) from %llx\n", (int)gettid(), cls == DARWIN_CLASS_MACH ? "trap" : "call",
 		        number, a[0], a[1], a[2], a[3], a[4], a[5], (unsigned long long)r[REG_RIP]);
@@ -2047,10 +2088,16 @@ static void on_dump(int sig, siginfo_t *si, void *ctx)
 			close(fd);
 		return;
 	}
+	static volatile int printing;
+
+	while (__atomic_exchange_n(&printing, 1, __ATOMIC_ACQUIRE))
+		syscall(SYS_sched_yield);
 	if (in_call) {
 		pd_log("pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)in_call->uc_mcontext.gregs[REG_RAX]);
 		abort_report(in_call);
-	}
+	} else
+		pd_log("pdlinux: thread %d is in the program, not a call\n", (int)gettid());
+	__atomic_store_n(&printing, 0, __ATOMIC_RELEASE);
 }
 
 static void on_fault(int sig, siginfo_t *si, void *ctx)
@@ -2171,6 +2218,7 @@ void darwin_syscalls_start(void)
 	if (getenv("PDLINUX_DUMP")) {
 		struct sigaction da = { .sa_sigaction = on_dump, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART };
 		sigaction(SIGRTMAX, &da, NULL);
+		dump_on = 1;
 	}
 	syscall(SYS_rt_sigaction, SIGSEGV, &fault, NULL, 8);
 	syscall(SYS_rt_sigaction, SIGBUS, &fault, NULL, 8);

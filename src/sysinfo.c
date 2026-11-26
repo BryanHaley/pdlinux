@@ -122,6 +122,29 @@ static long copy_out(const struct value *v, void *oldp, size_t *oldlenp)
 	return 0;
 }
 
+// kern.boottime: a struct timeval of when the host booted
+static long boottime_out(void *oldp, size_t *oldlenp)
+{
+	struct timespec up, now;
+	int64_t tv[2];
+
+	clock_gettime(CLOCK_BOOTTIME, &up);
+	clock_gettime(CLOCK_REALTIME, &now);
+	tv[0] = now.tv_sec - up.tv_sec - (now.tv_nsec < up.tv_nsec);
+	tv[1] = ((now.tv_nsec - up.tv_nsec + 1000000000L) % 1000000000L) / 1000;
+	if (oldlenp == NULL)
+		return 0;
+	if (oldp == NULL) {
+		*oldlenp = sizeof(tv);
+		return 0;
+	}
+	if (*oldlenp < sizeof(tv))
+		return -ENOMEM;
+	memcpy(oldp, tv, sizeof(tv));
+	*oldlenp = sizeof(tv);
+	return 0;
+}
+
 long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *oldlenp, const void *newp)
 {
 	char buf[128];
@@ -133,8 +156,13 @@ long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *o
 	buf[namelen] = 0;
 	if (newp != NULL)
 		return -EPERM;
-	if (lookup(buf, &v) != 0)
+	if (!strcmp(buf, "kern.boottime"))
+		return boottime_out(oldp, oldlenp);
+	if (lookup(buf, &v) != 0) {
+		if (getenv("PDLINUX_TRACE_SYSCTL"))
+			fprintf(stderr, "pdlinux: sysctl %s not known\n", buf);
 		return -ENOENT;
+	}
 	return copy_out(&v, oldp, oldlenp);
 }
 
@@ -150,6 +178,8 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 	};
 	struct value v;
 
+	if (count == 2 && mib[0] == CTL_KERN && mib[1] == 21 && newp == NULL)
+		return boottime_out(oldp, oldlenp);
 	if (count != 2 || newp != NULL)
 		return count == 2 ? -EPERM : -ENOENT;
 	for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
