@@ -1,0 +1,85 @@
+// memobj.c - memory entries: a port that stands for a piece of shared memory, which any task holding a send right can map
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+//
+// A memory entry is a broker port whose memory is a file in /dev/shm named by the port's number. The file is
+// removed by the broker when the last name for the port goes, as the memory goes with the last right on Darwin.
+// This is what IOSurface is built on: a surface's pages are an entry and its port is what other processes are given.
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "machc.h"
+#include "memobj.h"
+
+#define KERN_INVALID_ARGUMENT 4
+#define KERN_NO_SPACE 3
+#define KERN_RESOURCE_SHORTAGE 6
+#define VM_FLAGS_ANYWHERE 1
+
+static void entry_path(char *path, size_t size, uint32_t port)
+{
+	snprintf(path, size, "/dev/shm/pdlinux.%u.me%u", (unsigned)getuid(), port);
+}
+
+int memobj_create(uint64_t size, uint32_t *name)
+{
+	char path[96];
+	uint32_t id, n;
+	int fd, kr;
+
+	if (size == 0 || size > (1ull << 40))
+		return KERN_INVALID_ARGUMENT;
+	if ((kr = machc_alloc(1, &n)) != 0)
+		return kr;
+	if ((kr = machc_port_id(n, &id)) != 0) {
+		machc_destruct(n, 1);
+		return kr;
+	}
+	entry_path(path, sizeof(path), id);
+	unlink(path);
+	fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
+		if (fd >= 0)
+			close(fd);
+		unlink(path);
+		machc_destruct(n, 1);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	close(fd);
+	// only the send right stays: the entry lives while anyone holds one
+	machc_mod_refs(n, 1, -1);
+	*name = n;
+	return 0;
+}
+
+int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot)
+{
+	char path[96];
+	uint32_t id;
+	int fd, mflags = MAP_SHARED;
+	void *p;
+
+	if (name == 0) {
+		mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+		fd = -1;
+	} else {
+		if (machc_port_id(name, &id) != 0)
+			return KERN_INVALID_ARGUMENT;
+		entry_path(path, sizeof(path), id);
+		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0)
+			return KERN_INVALID_ARGUMENT;
+	}
+	if (!(flags & VM_FLAGS_ANYWHERE))
+		mflags |= MAP_FIXED_NOREPLACE;
+	p = mmap(flags & VM_FLAGS_ANYWHERE ? NULL : (void *)*address, (size_t)size, prot & 7, mflags, fd, (off_t)offset);
+	if (fd >= 0)
+		close(fd);
+	if (p == MAP_FAILED)
+		return errno == ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	*address = (uint64_t)p;
+	return 0;
+}

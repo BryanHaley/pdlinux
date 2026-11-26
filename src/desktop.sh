@@ -36,7 +36,7 @@ guestenv() { # root, then the extra NAME=value pairs
 	local keep=() v
 	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
 	# a host X display only where there is no Wayland one
-	[ -n "${WAYLAND_DISPLAY:-}" ] || { [ -z "${DISPLAY:-}" ] || keep+=("DISPLAY=$DISPLAY"); x=${XAUTHORITY:-$HOME/.Xauthority}; [ ! -r "$x" ] || keep+=("XAUTHORITY=$x"); }
+	[ -n "${WAYLAND_DISPLAY:-}" ] || { [ -z "${DISPLAY:-}" ] || keep+=("DISPLAY=$DISPLAY"); x=${XAUTHORITY:-$HOME/.Xauthority}; [ ! -r "$x" ] || keep+=("XAUTHORITY=/Volumes/Linux$(realpath "$x")"); }
 	env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
 		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
 		"${keep[@]}" "${@:2}"

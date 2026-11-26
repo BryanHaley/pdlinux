@@ -7,6 +7,8 @@
 #include <stdint.h>
 
 int darwin_signal_to_linux(int sig);
+void darwin_signal_observe(int sig);
+uint64_t darwin_signal_count(int sig);
 long darwin_sigaction(int sig, const void *nsa, void *osa);
 long darwin_sigprocmask(int how, const uint32_t *set, uint32_t *oset);
 long darwin_sigsuspend(uint32_t mask);

@@ -5,7 +5,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -108,6 +110,9 @@ long darwin_socket(int domain, int type, int proto)
 	// an unconnected datagram socket stands in that never becomes readable
 	if (domain == D_PF_SYSTEM && proto == D_SYSPROTO_EVENT)
 		return sys(SYS_socket, AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, 0, 0, 0);
+	// the routing socket, interface changes again: the same kind of socket that stays quiet
+	if (domain == 17)
+		return sys(SYS_socket, AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, 0, 0, 0);
 	int fam = family_in(domain);
 
 	if (fam < 0 || fam == AF_UNSPEC)
@@ -190,6 +195,35 @@ static const int sockopts[][2] = {
 	{ 0x0100, SO_OOBINLINE },
 };
 
+// IP, TCP and IPv6 level options: Darwin number, Linux number, -1 for an option with no counterpart that is accepted and ignored
+static int level_opt(int level, int name)
+{
+	static const int ip[][2] = {
+		{ 1, IP_OPTIONS }, { 2, IP_HDRINCL }, { 3, IP_TOS }, { 4, IP_TTL }, { 5, IP_RECVOPTS }, { 6, IP_RETOPTS },
+		{ 7, IP_PKTINFO }, { 8, IP_RETOPTS }, { 9, IP_MULTICAST_IF }, { 10, IP_MULTICAST_TTL }, { 11, IP_MULTICAST_LOOP },
+		{ 12, IP_ADD_MEMBERSHIP }, { 13, IP_DROP_MEMBERSHIP }, { 24, IP_RECVTTL }, { 26, IP_PKTINFO }, { 27, IP_RECVTOS },
+		{ 19, -1 }, { 20, -1 }, { 25, -1 }, { 28, -1 },
+	};
+	static const int tcp[][2] = {
+		{ 1, TCP_NODELAY }, { 2, TCP_MAXSEG }, { 4, TCP_CORK }, { 0x10, TCP_KEEPIDLE }, { 0x101, TCP_KEEPINTVL },
+		{ 0x102, TCP_KEEPCNT }, { 0x20, -1 },
+	};
+	static const int ip6[][2] = {
+		{ 4, IPV6_UNICAST_HOPS }, { 9, IPV6_MULTICAST_IF }, { 10, IPV6_MULTICAST_HOPS }, { 11, IPV6_MULTICAST_LOOP },
+		{ 12, IPV6_JOIN_GROUP }, { 13, IPV6_LEAVE_GROUP }, { 27, IPV6_V6ONLY }, { 35, IPV6_RECVTCLASS }, { 36, IPV6_TCLASS },
+		{ 37, IPV6_RECVHOPLIMIT }, { 46, IPV6_PKTINFO }, { 47, IPV6_HOPLIMIT }, { 61, IPV6_RECVPKTINFO }, { 14, -1 },
+		{ 42, -1 },
+	};
+	const int (*t)[2] = level == IPPROTO_IP ? ip : level == IPPROTO_TCP ? tcp : level == IPPROTO_IPV6 ? ip6 : NULL;
+	size_t n = level == IPPROTO_IP ? sizeof(ip) / sizeof(ip[0]) : level == IPPROTO_TCP ? sizeof(tcp) / sizeof(tcp[0])
+	                                                          : level == IPPROTO_IPV6 ? sizeof(ip6) / sizeof(ip6[0]) : 0;
+
+	for (size_t i = 0; i < n; i++)
+		if (t[i][0] == name)
+			return t[i][1];
+	return -2;
+}
+
 long darwin_sockopt(int set, int fd, int level, int name, void *val, uint32_t *len_or_size)
 {
 	if (level == 0 && name == 1 && !set) {
@@ -207,6 +241,15 @@ long darwin_sockopt(int set, int fd, int level, int name, void *val, uint32_t *l
 	}
 	if (level != D_SOL_SOCKET) {
 		uint32_t size = set ? (uint32_t)(uintptr_t)len_or_size : *len_or_size;
+		int lopt = level_opt(level, name);
+		if (lopt == -1)
+			return set ? 0 : -ENOPROTOOPT;
+		if (lopt >= 0)
+			name = lopt;
+		if (set && level == IPPROTO_IP && (name == IP_TTL || name == IP_TOS || name == IP_MULTICAST_TTL) && size == 1) {
+			int v = *(uint8_t *)val; // a byte-sized value goes in as an int
+			return sys(SYS_setsockopt, fd, level, name, (long)&v, sizeof(v), 0);
+		}
 		if (set)
 			return sys(SYS_setsockopt, fd, level, name, (long)val, size, 0);
 		socklen_t l = size;
@@ -269,6 +312,17 @@ static size_t cmsg_in(const struct darwin_msghdr *d, uint8_t *out, size_t room)
 		int32_t level = *(const int32_t *)(p + 4), type = *(const int32_t *)(p + 8);
 		if (len < 12 || p + len > end)
 			break;
+		if ((level == IPPROTO_IP && type == 26) || (level == IPPROTO_IPV6 && type == 46)) { // the packet info a send names
+			size_t data = len - 12, need = CMSG_SPACE(data);
+			if (used + need > room)
+				break;
+			struct cmsghdr *c = (struct cmsghdr *)(out + used);
+			c->cmsg_len = CMSG_LEN(data);
+			c->cmsg_level = level;
+			c->cmsg_type = level == IPPROTO_IP ? IP_PKTINFO : IPV6_PKTINFO;
+			memcpy(CMSG_DATA(c), p + 12, data);
+			used += need;
+		}
 		if (level == D_SOL_SOCKET && type == 1) { // SCM_RIGHTS
 			size_t data = len - 12;
 			size_t need = CMSG_SPACE(data);
@@ -291,6 +345,26 @@ static uint32_t cmsg_out(const struct msghdr *l, uint8_t *out, uint32_t room)
 	uint32_t used = 0;
 
 	for (struct cmsghdr *c = CMSG_FIRSTHDR(l); c; c = CMSG_NXTHDR((struct msghdr *)l, c)) {
+		int dlevel = 0, dtype = 0;
+		if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO)
+			dtype = 26;
+		else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL)
+			dtype = 24;
+		else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO)
+			dlevel = IPPROTO_IPV6, dtype = 46;
+		else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT)
+			dlevel = IPPROTO_IPV6, dtype = 47;
+		if (dtype) {
+			uint32_t pd = (uint32_t)(c->cmsg_len - CMSG_LEN(0)), pl = 12 + pd;
+			if (used + D_ALIGN(pl) > room)
+				break;
+			*(uint32_t *)(out + used) = pl;
+			*(int32_t *)(out + used + 4) = dlevel;
+			*(int32_t *)(out + used + 8) = dtype;
+			memcpy(out + used + 12, CMSG_DATA(c), pd);
+			used += D_ALIGN(pl);
+			continue;
+		}
 		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
 			continue;
 		uint32_t data = (uint32_t)(c->cmsg_len - CMSG_LEN(0));

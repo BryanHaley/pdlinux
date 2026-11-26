@@ -12,6 +12,7 @@
 #include "commpage.h"
 #include "mach_kernel.h"
 #include "machc.h"
+#include "memobj.h"
 #include "semaphores.h"
 #include "threads.h"
 
@@ -372,6 +373,108 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->ndr = ndr;
 		r->cpu_count = (uint32_t)n;
 		r->info_count = (uint32_t)n * 4;
+		return MACH_MSG_SUCCESS;
+	}
+	case 3403: { // _kernelrpc_mach_ports_register3(task, port1, port2, port3): three port descriptors, kept for children
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header) + 4;
+		uint32_t set[3];
+
+		for (int i = 0; i < 3; i++)
+			set[i] = *(const uint32_t *)(b + 12 * i);
+		return reply_simple(buf, &copy, machc_set_registered(set));
+	}
+	case 3404: { // _kernelrpc_mach_ports_lookup3(task): the registered ports, three descriptors
+		uint32_t got[3] = { 0, 0, 0 };
+
+		if (machc_get_registered(got) != 0)
+			return reply_simple(buf, &copy, KERN_FAILURE);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t count;
+			struct {
+				uint32_t name, pad1;
+				uint16_t pad2;
+				uint8_t disposition, type;
+			} port[3];
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSGH_BITS_COMPLEX | (MACH_MSG_TYPE_PORT_SEND_ONCE << 8);
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->count = 3;
+		for (int i = 0; i < 3; i++) {
+			r->port[i].name = got[i];
+			r->port[i].disposition = MACH_MSG_TYPE_PORT_SEND;
+			r->port[i].type = MACH_MSG_PORT_DESCRIPTOR;
+		}
+		return MACH_MSG_SUCCESS;
+	}
+	case 4817: { // mach_make_memory_entry_64(task, &size, offset, permission, &handle, parent): a new entry for NAMED_CREATE
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header) + 4 + 12 + sizeof(struct ndr_record);
+		uint64_t size;
+		int32_t permission;
+		uint32_t name = 0;
+		int kr;
+
+		memcpy(&size, b, 8);
+		memcpy(&permission, b + 16, 4);
+		if (!(permission & 0x20000)) // MAP_MEM_NAMED_CREATE: entries of existing memory are not made here
+			return reply_simple(buf, &copy, 46);
+		kr = memobj_create(size, &name);
+		if (kr != 0)
+			return reply_simple(buf, &copy, kr);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t descriptor_count;
+			uint32_t name, pad1;
+			uint16_t pad2;
+			uint8_t disposition, type;
+			struct ndr_record ndr;
+			uint64_t size;
+		} *r = buf; // a reply carrying a port has no return code, the NDR record and the out values follow the descriptor
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSGH_BITS_COMPLEX | (MACH_MSG_TYPE_PORT_SEND_ONCE << 8);
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->descriptor_count = 1;
+		r->name = name;
+		r->disposition = MACH_MSG_TYPE_PORT_SEND;
+		r->type = MACH_MSG_PORT_DESCRIPTOR;
+		r->ndr = ndr;
+		r->size = size;
+		return MACH_MSG_SUCCESS;
+	}
+	case 4811: { // mach_vm_map(task, &address, size, mask, flags, object, offset, copy, cur, max, inherit)
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
+		uint32_t object = *(const uint32_t *)(b + 4);
+		const uint8_t *p = b + 4 + 12 + sizeof(struct ndr_record);
+		uint64_t address, size, offset;
+		int32_t flags, cur;
+		int kr;
+
+		memcpy(&address, p, 8);
+		memcpy(&size, p + 8, 8);
+		memcpy(&flags, p + 24, 4);
+		memcpy(&offset, p + 28, 8);
+		memcpy(&cur, p + 40, 4);
+		kr = memobj_map(object, &address, size, flags, offset, cur);
+		if (kr != 0)
+			return reply_simple(buf, &copy, kr);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			struct ndr_record ndr;
+			int32_t ret;
+			uint64_t address;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSG_TYPE_PORT_SEND_ONCE << 8;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->ndr = ndr;
+		r->address = address;
 		return MACH_MSG_SUCCESS;
 	}
 	case 3218: // mach_port_set_attributes: queue limits and the like, nothing to keep here

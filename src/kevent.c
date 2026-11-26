@@ -20,6 +20,7 @@
 #include "darwin_syscalls.h"
 #include "kevent.h"
 #include "machc.h"
+#include "signals.h"
 #include "threads.h"
 
 #define EVFILT_READ (-1)
@@ -28,7 +29,9 @@
 #define EVFILT_USER (-10)
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_WORKLOOP (-17)
+#define EVFILT_VNODE (-4)
 #define EVFILT_PROC (-5)
+#define EVFILT_SIGNAL (-6)
 #define NOTE_EXIT 0x80000000u
 
 // EVFILT_WORKLOOP fflags: a thread request for the workloop, and a thread waiting on another's dispatch_sync
@@ -70,6 +73,7 @@ struct knote {
 	struct kevent_qos_s ev;
 	uint64_t deadline, interval; // timers, in nanoseconds on the mach_absolute_time clock
 	uint64_t fires;
+	uint64_t sigseen; // EVFILT_SIGNAL: arrivals already reported
 	long host_pid; // EVFILT_PROC: the watched process on the host, once the pid map has it
 };
 
@@ -239,6 +243,9 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 {
 	if (e->filter == EVFILT_WORKLOOP)
 		return apply_workloop(wl, e);
+	// file watches never fire here and an app may hold thousands: they are accepted and not kept
+	if (e->filter == EVFILT_VNODE && kq != 0)
+		return 0;
 	// the kernel makes a workloop when its first event source arrives, and its events start the worker. A direct
 	// receive (MACH_RCV_MSG) comes from a loop libdispatch is still setting up: the worker waits a moment
 	if (wl && (e->flags & EV_ADD)) {
@@ -251,7 +258,7 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	}
 	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
-	            e->filter == EVFILT_MACHPORT;
+	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL;
 
 	// the workqueue kqueue refuses what it cannot deliver, as libdispatch expects; a kqueue() kqueue keeps the
 	// registration (signals, processes, files, Mach ports) and it simply never fires yet
@@ -278,6 +285,10 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 		k->ev = *e;
 		k->ev.fflags = 0;
 		k->enabled = 1;
+		if (e->filter == EVFILT_SIGNAL) {
+			darwin_signal_observe((int)e->ident);
+			k->sigseen = darwin_signal_count((int)e->ident);
+		}
 	}
 	if (e->flags & EV_ADD) {
 		k->ev.flags = e->flags & ~(EV_ADD | EV_RECEIPT);
@@ -370,6 +381,17 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 				data = 0;
 			} else {
 				uint64_t soon = now + 10000000ull;
+				if (soon < *next)
+					*next = soon;
+			}
+		} else if (k->ev.filter == EVFILT_SIGNAL) {
+			uint64_t seen = darwin_signal_count((int)k->ev.ident);
+			if (seen > k->sigseen) {
+				data = (int64_t)(seen - k->sigseen);
+				k->sigseen = seen;
+				ready = 1;
+			} else {
+				uint64_t soon = now + 20000000ull;
 				if (soon < *next)
 					*next = soon;
 			}
@@ -547,17 +569,6 @@ long darwin_kevent_changes(const struct kevent_qos_s *changes, int nchanges, str
 	return changes_on(0, changes, nchanges, out, nout);
 }
 
-// a descriptor closed or replaced: its read and write knotes go, in every kqueue, as the kernel drops them
-void darwin_kevent_fd_closed(int fd)
-{
-	pthread_mutex_lock(&kq_lock);
-	for (int i = 0; i < MAX_KNOTES; i++)
-		if (knotes[i].used && knotes[i].ev.ident == (uint64_t)fd &&
-		    (knotes[i].ev.filter == EVFILT_READ || knotes[i].ev.filter == EVFILT_WRITE))
-			knotes[i].used = 0;
-	pthread_mutex_unlock(&kq_lock);
-}
-
 // kevent_id: changes on one workloop's knotes and on the workloop itself
 long darwin_kevent_id(uint64_t id, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout)
 {
@@ -580,6 +591,24 @@ void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *chang
 #define MAX_KQ_FD 4096
 static int kq_of_fd[MAX_KQ_FD];
 static int next_kq = 1;
+
+// a descriptor closed or replaced: its read and write knotes go, in every kqueue, as the kernel drops them
+void darwin_kevent_fd_closed(int fd)
+{
+	pthread_mutex_lock(&kq_lock);
+	for (int i = 0; i < MAX_KNOTES; i++)
+		if (knotes[i].used && knotes[i].ev.ident == (uint64_t)fd &&
+		    (knotes[i].ev.filter == EVFILT_READ || knotes[i].ev.filter == EVFILT_WRITE))
+			knotes[i].used = 0;
+	// a closed kqueue descriptor is no kqueue any more: its number is the next socket's and poll must not skip it
+	if (fd >= 0 && fd < MAX_KQ_FD && kq_of_fd[fd]) {
+		for (int i = 0; i < MAX_KNOTES; i++)
+			if (knotes[i].used && knotes[i].kq == kq_of_fd[fd])
+				knotes[i].used = 0;
+		kq_of_fd[fd] = 0;
+	}
+	pthread_mutex_unlock(&kq_lock);
+}
 
 long darwin_kqueue(void)
 {
@@ -666,6 +695,8 @@ int darwin_kqueue_ready(int fd)
 			ready = k->fired;
 		else if (k->ev.filter == EVFILT_MACHPORT)
 			ready = machc_peek((uint32_t)k->ev.ident) > 0;
+		else if (k->ev.filter == EVFILT_SIGNAL)
+			ready = darwin_signal_count((int)k->ev.ident) > k->sigseen;
 		else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT))
 			ready = proc_exited(k);
 		else if (k->ev.filter == EVFILT_READ || k->ev.filter == EVFILT_WRITE) {

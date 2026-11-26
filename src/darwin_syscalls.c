@@ -771,6 +771,39 @@ static const char *chdir_path(const char *path, char *buf, size_t size)
 	return rooted(guest, buf, size);
 }
 
+// a top-level entry of the root that links to an absolute host path (a store directory) is that directory itself
+// to the guest: the answer is kept per name, the root does not change
+static const char *root_leak(const char *name, size_t n)
+{
+	static struct { char name[64]; char *target; } cache[64];
+	static _Atomic int count;
+	int seen = atomic_load_explicit(&count, memory_order_acquire);
+
+	if (n == 0 || n >= sizeof(cache[0].name))
+		return NULL;
+	for (int i = 0; i < seen; i++)
+		if (!strncmp(cache[i].name, name, n) && !cache[i].name[n])
+			return cache[i].target;
+	char link[4096], tgt[4096];
+	ssize_t r;
+	snprintf(link, sizeof(link), "%s/%.*s", pd_root, (int)n, name);
+	r = readlink(link, tgt, sizeof(tgt) - 1);
+	if (r > 0)
+		tgt[r] = 0;
+	char *keep = r > 0 && tgt[0] == '/' ? strdup(tgt) : NULL;
+	// the table is filled once: a lost race only means the answer is looked up again
+	int slot = atomic_fetch_add(&count, 1);
+	if (slot >= 64) {
+		atomic_store(&count, 64);
+		return keep;
+	}
+	cache[slot].target = keep;
+	memcpy(cache[slot].name, name, n);
+	cache[slot].name[n] = 0;
+	atomic_thread_fence(memory_order_release);
+	return keep;
+}
+
 static const char *rooted(const char *path, char *buf, size_t size)
 {
 	char clean[4096];
@@ -782,6 +815,12 @@ static const char *rooted(const char *path, char *buf, size_t size)
 	if (strstr(path, "/.") && strlen(path) < sizeof(clean)) {
 		collapse(path, clean, sizeof(clean));
 		path = clean;
+	}
+	// the guest shares the host's network, so it resolves names with the host's resolver settings
+	if (!strcmp(path, "/etc/resolv.conf") || !strcmp(path, "/private/etc/resolv.conf") ||
+	    !strcmp(path, "/var/run/resolv.conf")) {
+		snprintf(buf, size, "/etc/resolv.conf");
+		return buf;
 	}
 	if (path_under(path, LINUX_VOLUME)) {
 		const char *rest = path + sizeof(LINUX_VOLUME) - 1;
@@ -798,12 +837,23 @@ static const char *rooted(const char *path, char *buf, size_t size)
 		snprintf(buf, size, "%s/Volumes", state());
 		return buf;
 	}
+	// the host's X and ICE sockets are where the host keeps them, /tmp is the state directory's otherwise
+	if (path_under(path, "/tmp/.X11-unix") || path_under(path, "/tmp/.ICE-unix") || path_under(path, "/tmp/.font-unix")) {
+		if (path != orig) {
+			snprintf(buf, size, "%s", clean);
+			return buf;
+		}
+		return orig;
+	}
 	// /var, /private and /Library/Preferences go to the state directory, filled on first use from the root
-	if (!strncmp(path, "/var/", 5) || !strcmp(path, "/var") || !strncmp(path, "/private/", 9) ||
+	if (!strncmp(path, "/var/", 5) || !strcmp(path, "/var") || !strncmp(path, "/tmp/", 5) || !strcmp(path, "/tmp") ||
+	    !strncmp(path, "/private/", 9) ||
 	    !strncmp(path, "/Library/Preferences", 20)) {
 		const char *p = !strncmp(path, "/private/", 9) ? path + 8 : path;
 		snprintf(buf, size, "%s%s", state(), p);
 		make_parents(buf);
+		if (!strcmp(path, "/tmp") || !strcmp(path, "/private/tmp"))
+			mkdir(buf, 01777);
 		return buf;
 	}
 	// the console is a file in the state directory: the host's console is root's, a Darwin system process writes to it
@@ -827,11 +877,36 @@ static const char *rooted(const char *path, char *buf, size_t size)
 	if (pd_root == NULL)
 		return host;
 	char *root_buf = alloca(size);
-	snprintf(root_buf, size, "%s%s", pd_root, path);
+	const char *lead = path + 1, *slash = strchr(lead, '/');
+	const char *leak = slash || *lead ? root_leak(lead, slash ? (size_t)(slash - lead) : strlen(lead)) : NULL;
+	if (leak)
+		snprintf(root_buf, size, "%s%s", leak, slash ? slash : "");
+	else
+		snprintf(root_buf, size, "%s%s", pd_root, path);
 	if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
 		return host;
 	snprintf(buf, size, "%s", root_buf);
 	return buf;
+}
+
+// the PureDarwin root as one directory: a descriptor open on it is told apart by device and inode
+int pdlinux_root_fd(int fd)
+{
+	struct stat a, b;
+
+	return pd_root && fstat(fd, &a) == 0 && stat(pd_root, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// an entry of the root that links to an absolute host path, as the type of what it leads to: the guest does not see the host
+int pdlinux_leak_type(int fd, const char *name)
+{
+	char tgt[4096];
+	struct stat st;
+	ssize_t n = readlinkat(fd, name, tgt, sizeof(tgt) - 1);
+
+	if (n <= 0 || tgt[0] != '/' || fstatat(fd, name, &st, 0) != 0)
+		return -1;
+	return S_ISDIR(st.st_mode) ? 4 : S_ISREG(st.st_mode) ? 8 : -1;
 }
 
 // a path relative to a directory descriptor opened on the PureDarwin root or below it: the lookup has to go

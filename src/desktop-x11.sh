@@ -27,9 +27,9 @@ setsid=$(command -v setsid) || { echo "$(basename "$0"): setsid not found" >&2; 
 guestenv() { # root, then the extra NAME=value pairs
 	local keep=() v
 	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
-	# the X cookie: the guests home is not the hosts, so name the host file explicitly
+	# the X cookie: the guest reaches host files through /Volumes/Linux, its own /tmp is the state directory
 	local xauth=${XAUTHORITY:-$HOME/.Xauthority}
-	[ ! -r "$xauth" ] || keep+=("XAUTHORITY=$xauth")
+	[ ! -r "$xauth" ] || keep+=("XAUTHORITY=/Volumes/Linux$(realpath "$xauth")")
 	env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
 		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
 		DISPLAY=${DISPLAY:?set DISPLAY} PD_WINDOWSERVER=x11 ${keep[@]+"${keep[@]}"} "${@:2}"

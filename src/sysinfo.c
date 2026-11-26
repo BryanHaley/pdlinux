@@ -3,6 +3,10 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#include <sys/socket.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -166,6 +170,153 @@ long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *o
 	return copy_out(&v, oldp, oldlenp);
 }
 
+
+// sysctl net.route.0.0.iflist: the interfaces and their addresses as routing messages, which getifaddrs reads.
+// Darwin's if_msghdr is 16 bytes and an if_data of 96, ifa_msghdr 20, sockaddrs padded to 4 after a length byte
+static size_t put_sa(uint8_t *out, const void *sa, size_t len)
+{
+	size_t n = (len + 3) & ~(size_t)3;
+
+	memset(out, 0, n ? n : 4);
+	memcpy(out, sa, len);
+	out[0] = (uint8_t)len;
+	return n ? n : 4;
+}
+
+static uint32_t iff_in(unsigned f)
+{
+	uint32_t o = f & (IFF_UP | IFF_BROADCAST | IFF_LOOPBACK | IFF_POINTOPOINT | IFF_RUNNING);
+
+	if (f & IFF_MULTICAST)
+		o |= 0x8000;
+	if (!(f & (IFF_BROADCAST | IFF_POINTOPOINT)) && !(f & IFF_LOOPBACK))
+		o |= 0x800;
+	return o;
+}
+
+static long net_iflist(void *oldp, size_t *oldlenp)
+{
+	struct ifaddrs *all, *a;
+	size_t cap = 65536, used = 0;
+	uint8_t *m = malloc(cap);
+
+	if (!m || getifaddrs(&all) != 0) {
+		free(m);
+		return -ENOMEM;
+	}
+	for (a = all; a; a = a->ifa_next) {
+		// one link entry per interface, taken from the packet-family one
+		if (!a->ifa_addr || a->ifa_addr->sa_family != AF_PACKET)
+			continue;
+		struct sockaddr_ll *ll = (struct sockaddr_ll *)a->ifa_addr;
+		size_t nlen = strlen(a->ifa_name), alen = ll->sll_halen;
+		uint8_t dl[8 + 32];
+		memset(dl, 0, sizeof(dl));
+		dl[1] = 18;
+		*(uint16_t *)(dl + 2) = (uint16_t)ll->sll_ifindex;
+		dl[4] = ll->sll_hatype == 772 ? 24 : 6; // IFT_LOOP or IFT_ETHER
+		dl[5] = (uint8_t)nlen;
+		dl[6] = (uint8_t)alen;
+		memcpy(dl + 8, a->ifa_name, nlen);
+		memcpy(dl + 8 + nlen, ll->sll_addr, alen);
+		if (used + 4096 > cap) {
+			cap *= 2;
+			m = realloc(m, cap);
+			if (!m)
+				return -ENOMEM;
+		}
+		uint8_t *h = m + used;
+		memset(h, 0, 112);
+		*(uint8_t *)(h + 2) = 5, *(uint8_t *)(h + 3) = 0xe;
+		*(int32_t *)(h + 4) = 1 << 4; // RTA_IFP
+		*(int32_t *)(h + 8) = (int32_t)iff_in(a->ifa_flags);
+		*(uint16_t *)(h + 12) = (uint16_t)ll->sll_ifindex;
+		h[16] = ll->sll_hatype == 772 ? 24 : 6; // ifi_type
+		h[19] = (uint8_t)alen, h[20] = ll->sll_hatype == 772 ? 0 : 14; // ifi_addrlen, ifi_hdrlen
+		*(uint32_t *)(h + 16 + 8) = 1500; // ifi_mtu
+		*(uint32_t *)(h + 16 + 16) = 1000000000; // ifi_baudrate
+		size_t n = 112 + put_sa(h + 112, dl, 8 + nlen + alen);
+		*(uint16_t *)h = (uint16_t)n;
+		used += n;
+		for (struct ifaddrs *b = all; b; b = b->ifa_next) {
+			if (strcmp(b->ifa_name, a->ifa_name) || !b->ifa_addr)
+				continue;
+			int fam = b->ifa_addr->sa_family;
+			size_t sl = fam == AF_INET ? 16 : fam == AF_INET6 ? 28 : 0;
+			if (!sl || !b->ifa_netmask)
+				continue;
+			if (used + 4096 > cap) {
+				cap *= 2;
+				m = realloc(m, cap);
+				if (!m)
+					return -ENOMEM;
+			}
+			h = m + used;
+			memset(h, 0, 20);
+			*(uint8_t *)(h + 2) = 5, *(uint8_t *)(h + 3) = 0xc;
+			*(int32_t *)(h + 4) = (1 << 2) | (1 << 5) | (b->ifa_broadaddr && fam == AF_INET ? 1 << 6 : 0);
+			*(uint16_t *)(h + 12) = (uint16_t)ll->sll_ifindex;
+			n = 20;
+			uint8_t sa[28];
+			// netmask, address, broadcast in index order, family bytes set as Darwin's
+			memset(sa, 0, sizeof(sa));
+			memcpy(sa, b->ifa_netmask, sl);
+			*(uint16_t *)sa = 0;
+			sa[1] = (uint8_t)(fam == AF_INET ? 2 : 30);
+			if (fam == AF_INET)
+				memmove(sa + 4, (uint8_t *)b->ifa_netmask + 4, 4), memset(sa + 2, 0, 2);
+			else
+				memmove(sa + 8, (uint8_t *)b->ifa_netmask + 8, 16);
+			n += put_sa(h + n, sa, sl);
+			memset(sa, 0, sizeof(sa));
+			memcpy(sa, b->ifa_addr, sl);
+			sa[1] = (uint8_t)(fam == AF_INET ? 2 : 30);
+			if (fam == AF_INET)
+				memmove(sa + 4, (uint8_t *)b->ifa_addr + 4, 4), memset(sa + 2, 0, 2);
+			else {
+				memmove(sa + 8, (uint8_t *)b->ifa_addr + 8, 16);
+				memmove(sa + 24, (uint8_t *)b->ifa_addr + 24, 4);
+				*(uint32_t *)(sa + 4) = 0;
+			}
+			n += put_sa(h + n, sa, sl);
+			if (b->ifa_broadaddr && fam == AF_INET) {
+				memset(sa, 0, sizeof(sa));
+				sa[1] = 2;
+				memcpy(sa + 4, (uint8_t *)b->ifa_broadaddr + 4, 4);
+				n += put_sa(h + n, sa, 16);
+			}
+			*(uint16_t *)h = (uint16_t)n;
+			used += n;
+		}
+	}
+	freeifaddrs(all);
+	long r = 0;
+	if (!oldp)
+		*oldlenp = used;
+	else if (*oldlenp < used)
+		r = -ENOMEM;
+	else {
+		memcpy(oldp, m, used);
+		*oldlenp = used;
+	}
+	free(m);
+	return r;
+}
+
+static int iflist_reader(void)
+{
+	char cl[512];
+	int f = open("/proc/self/cmdline", O_RDONLY);
+	ssize_t n = f >= 0 ? read(f, cl, sizeof(cl) - 1) : 0;
+
+	if (f >= 0)
+		close(f);
+	for (ssize_t i = 0; i + 5 < n; i++)
+		if (!memcmp(cl + i, "mdnsd", 5))
+			return 1;
+	return 0;
+}
+
 long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp)
 {
 	static const struct { int a, b; const char *name; } table[] = {
@@ -178,6 +329,11 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 	};
 	struct value v;
 
+	// only mDNSResponder reads the list so far: configd takes the same list for something it does not survive
+	if (count == 6 && mib[0] == 4 && mib[1] == 17 && mib[4] == 3 && !iflist_reader())
+		return -ENOENT;
+	if (count == 6 && mib[0] == 4 && mib[1] == 17 && mib[4] == 3 && newp == NULL && oldlenp)
+		return net_iflist(oldp, oldlenp);
 	if (count == 2 && mib[0] == CTL_KERN && mib[1] == 21 && newp == NULL)
 		return boottime_out(oldp, oldlenp);
 	if (count != 2 || newp != NULL)
@@ -197,6 +353,9 @@ struct linux_dirent64 {
 };
 
 // Darwin's dirent with 64-bit inodes: ino, seekoff, reclen, namlen, type, then the name, records 8-aligned
+int pdlinux_root_fd(int fd);
+int pdlinux_leak_type(int fd, const char *name);
+
 long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep)
 {
 	char tmp[16384];
@@ -205,9 +364,23 @@ long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep)
 
 	if (basep)
 		*basep = pos < 0 ? 0 : pos;
+	int root = pdlinux_root_fd(fd);
 	n = syscall(SYS_getdents64, fd, tmp, want);
 	if (n < 0)
 		return -errno;
+	// the root's first read also names /Volumes, which is the state directory's
+	if (root && pos == 0 && size > 64) {
+		char *r = buf;
+		memset(r, 0, 32);
+		uint64_t ino = 0x7fffffff; // an entry with inode 0 is a deleted one
+		memcpy(r, &ino, 8);
+		uint16_t rl = 32, nl = 7;
+		memcpy(r + 16, &rl, 2);
+		memcpy(r + 18, &nl, 2);
+		r[20] = 4;
+		memcpy(r + 21, "Volumes", 7);
+		out = 32;
+	}
 	for (long off = 0; off < n;) {
 		struct linux_dirent64 *d = (struct linux_dirent64 *)(tmp + off);
 		size_t namlen = strlen(d->d_name), reclen = (21 + namlen + 1 + 7) & ~(size_t)7;
@@ -224,6 +397,11 @@ long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep)
 		memcpy(r + 16, &rl, 2);
 		memcpy(r + 18, &nl, 2);
 		r[20] = (char)d->d_type;
+		if (root && d->d_type == 10) { // a link to a host path is shown as what it leads to
+			int t = pdlinux_leak_type(fd, d->d_name);
+			if (t >= 0)
+				r[20] = (char)t;
+		}
 		memcpy(r + 21, d->d_name, namlen);
 		out += reclen;
 		off += d->d_reclen;

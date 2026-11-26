@@ -85,6 +85,10 @@ struct action {
 
 static struct action actions[32];
 
+// kqueue signal sources: how often each signal arrived, and which are watched
+static volatile uint64_t arrivals[32];
+static volatile int observed[32];
+
 // Darwin's siginfo: signo, errno, code, pid, uid, status, addr, value, band, padding, 104 bytes
 struct darwin_siginfo {
 	int32_t signo, err, code, pid;
@@ -108,6 +112,8 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	dispatch_selector = SELECTOR_ALLOW;
 	init_tables();
 	int dsig = to_darwin[lsig];
+	if (dsig > 0 && dsig < 32)
+		__atomic_add_fetch(&arrivals[dsig], 1, __ATOMIC_SEQ_CST);
 	if (dsig <= 0 || dsig >= 32 || actions[dsig].handler <= 1) {
 		dispatch_selector = saved;
 		return;
@@ -151,11 +157,13 @@ long darwin_sigaction(int sig, const void *nsa, void *osa)
 	if (!lsig || lsig == SIGSYS)
 		return 0;
 	struct kernel_sigaction ksa = { 0 };
-	if (n->handler <= 1)
+	if (n->handler == 1 && observed[sig])
+		ksa.handler = (void *)deliver; // ignored, but a kqueue still counts it
+	else if (n->handler <= 1)
 		ksa.handler = (void *)n->handler;
 	else
 		ksa.handler = (void *)deliver;
-	ksa.flags = L_SA_RESTORER | (n->handler > 1 ? SA_SIGINFO : 0);
+	ksa.flags = L_SA_RESTORER | (ksa.handler == (void *)deliver ? SA_SIGINFO : 0);
 	if (n->flags & D_SA_ONSTACK)
 		ksa.flags |= SA_ONSTACK;
 	if (n->flags & D_SA_RESTART)
@@ -173,6 +181,29 @@ long darwin_sigaction(int sig, const void *nsa, void *osa)
 	if (syscall(SYS_rt_sigaction, lsig, &ksa, NULL, 8) != 0)
 		return -errno;
 	return 0;
+}
+
+// a kqueue watches a signal: an ignored one must still arrive, so it gets the counting handler
+void darwin_signal_observe(int sig)
+{
+	int lsig = darwin_signal_to_linux(sig);
+	struct kernel_sigaction old = { 0 };
+
+	if (!lsig || lsig == SIGSYS || sig >= 32)
+		return;
+	observed[sig] = 1;
+	if (syscall(SYS_rt_sigaction, lsig, NULL, &old, 8) != 0 || old.handler != (void *)SIG_IGN)
+		return;
+	struct kernel_sigaction ksa = { 0 };
+	ksa.handler = (void *)deliver;
+	ksa.flags = L_SA_RESTORER | SA_SIGINFO | SA_RESTART;
+	ksa.restorer = pdlinux_restorer;
+	syscall(SYS_rt_sigaction, lsig, &ksa, NULL, 8);
+}
+
+uint64_t darwin_signal_count(int sig)
+{
+	return sig > 0 && sig < 32 ? __atomic_load_n(&arrivals[sig], __ATOMIC_SEQ_CST) : 0;
 }
 
 // how is Darwin's: 1 block, 2 unblock, 3 set

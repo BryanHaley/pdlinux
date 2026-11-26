@@ -40,6 +40,7 @@ struct msg {
 struct port {
 	int used, receiver; // receiver task, -1 once the receive right is gone
 	int is_set, sets[MAX_PORT_SETS]; // a port set, or the sets a port belongs to, 0 for none
+	int notify_dead; // a port that gets a dead name notification when this one loses its receiver, 0 for none
 	int kobject; // a task port: the task it stands for (index + 1); messages to it are kernel calls, dropped here
 	int qlen;
 	struct msg *head, *tail;
@@ -57,6 +58,7 @@ struct task {
 	int special[8]; // port ids, a send right each
 	int task_port; // the port standing for this task, made when it is first sent
 	int child_special[8]; // special ports for the next child, from posix_spawn's port actions
+	int registered[3]; // mach_ports_register: ports a task and its children can look up
 };
 
 struct waiter {
@@ -496,10 +498,52 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	return 0;
 }
 
+// the kernel's dead name notification for a port, queued on the port that asked for it: id 72, the name the
+// receiving task holds for the dead port
+static void send_dead_name(int dead)
+{
+	int dest = ports[dead].notify_dead;
+
+	ports[dead].notify_dead = 0;
+	if (dest <= 0 || !ports[dest].used || ports[dest].receiver < 0)
+		return;
+	struct entry *e = by_port(&tasks[ports[dest].receiver], dead);
+	struct {
+		struct machd_wire w;
+		struct header h;
+		uint8_t ndr[8];
+		uint32_t name;
+	} r;
+	memset(&r, 0, sizeof(r));
+	r.w.msg_size = sizeof(struct header) + 12;
+	r.w.dest_disp = MACHD_PORT_SEND_ONCE;
+	r.h.size = r.w.msg_size;
+	r.h.remote = (uint32_t)dest;
+	r.h.id = 72; // MACH_NOTIFY_DEAD_NAME
+	r.ndr[4] = 1;
+	r.name = e ? e->name : 0;
+	struct msg *m = malloc(sizeof(*m) + sizeof(r));
+	if (!m)
+		return;
+	m->next = NULL;
+	m->len = sizeof(r);
+	memcpy(m->data, &r, sizeof(r));
+	struct port *p = &ports[dest];
+	if (p->tail)
+		p->tail->next = m;
+	else
+		p->head = m;
+	p->tail = m;
+	p->qlen++;
+	wake_waiters(dest);
+}
+
 static void destroy_receive(struct task *t, struct entry *e)
 {
 	struct port *p = &ports[e->port];
 
+	if (p->receiver != -1 && p->notify_dead)
+		send_dead_name(e->port);
 	p->receiver = -1;
 	free_queue(p);
 	e->rights &= ~RIGHT_RECEIVE;
@@ -560,6 +604,9 @@ static void collect_ports(void)
 		}
 		if (t->task_port > 0 && t->task_port < MAX_PORTS)
 			mark[t->task_port] = 1;
+		for (int w = 0; w < 3; w++)
+			if (t->registered[w] > 0 && t->registered[w] < MAX_PORTS)
+				mark[t->registered[w]] = 1;
 	}
 	for (int p = 1; p < MAX_PORTS; p++)
 		if (ports[p].used)
@@ -569,6 +616,10 @@ static void collect_ports(void)
 	for (int p = 1; p < MAX_PORTS; p++)
 		if (ports[p].used && !mark[p]) {
 			freed++;
+			// the memory of a memory entry lives as long as its port
+			char path[96];
+			snprintf(path, sizeof(path), "/dev/shm/pdlinux.%u.me%d", (unsigned)getuid(), p);
+			unlink(path);
 			free_queue(&ports[p]);
 			ports[p].used = 0;
 			for (int q = 1; q < MAX_PORTS; q++)
@@ -700,6 +751,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			root_task = i;
 		if (parent > 0 && parent < MAX_TASKS && tasks[parent].used) {
 			memcpy(tasks[i].special, tasks[parent].special, sizeof(tasks[i].special));
+			memcpy(tasks[i].registered, tasks[parent].registered, sizeof(tasks[i].registered));
 			for (int w = 0; w < 8; w++)
 				if (tasks[parent].child_special[w]) {
 					// -1 is a snapshot of an empty slot
@@ -803,6 +855,41 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			e->rights &= ~RIGHT_SEND;
 		destroy_receive(t, e);
 		send_reply(fd, 0, NULL, 0);
+		return;
+	}
+	case MACHD_SET_REGISTERED: { // up to three names, 0 for none: the ports mach_ports_lookup gives back
+		for (int w = 0; w < 3; w++) {
+			struct entry *e = a[w] ? by_name(t, a[w]) : NULL;
+			t->registered[w] = e ? e->port : 0;
+		}
+		send_reply(fd, 0, NULL, 0);
+		return;
+	}
+	case MACHD_GET_REGISTERED: { // send rights to the registered ports, in this task's names
+		uint32_t names[3];
+		for (int w = 0; w < 3; w++)
+			names[w] = t->registered[w] ? insert(t, t->registered[w], MACHD_PORT_SEND) : 0;
+		send_reply(fd, 0, names, sizeof(names));
+		return;
+	}
+	case MACHD_REQUEST_NOTIFY: { // name, notify name (a receive right here): a dead name notification for the port
+		struct entry *e = by_name(t, a[0]);
+		struct entry *n = by_name(t, a[1]);
+		if (!e || !n || !(n->rights & RIGHT_RECEIVE)) {
+			send_reply(fd, MACHD_KERN_INVALID_ARGUMENT, NULL, 0);
+			return;
+		}
+		ports[e->port].notify_dead = n->port;
+		// a port already dead answers at once
+		if (ports[e->port].receiver < 0)
+			send_dead_name(e->port);
+		send_reply(fd, 0, NULL, 0);
+		return;
+	}
+	case MACHD_PORT_ID: { // name: the broker's number for the port, the same in every task that names it
+		struct entry *e = by_name(t, a[0]);
+		uint32_t id = e ? (uint32_t)e->port : 0;
+		send_reply(fd, e ? 0 : MACHD_KERN_INVALID_NAME, &id, 4);
 		return;
 	}
 	case MACHD_TYPE: { // name: the rights held

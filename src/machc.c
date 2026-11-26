@@ -40,8 +40,14 @@ void machc_set_exec_task(uint32_t id)
 	exec_task = id;
 }
 
+static int connection(void);
+
+// the task's id for an exec to carry along; a forked child joins the broker first, as a child of its parent,
+// or the program it becomes would start as a task of nobody's
 uint32_t machc_task(void)
 {
+	if (!task_id && parent_task)
+		connection();
 	return task_id;
 }
 
@@ -533,6 +539,35 @@ int machc_list_pids(uint32_t *pairs, int max)
 int machc_type(uint32_t name, uint32_t *rights)
 {
 	return simple(MACHD_TYPE, &name, 1, rights);
+}
+
+// the broker's number for the port a name stands for, equal in every task that holds a right to it
+int machc_port_id(uint32_t name, uint32_t *id)
+{
+	return simple(MACHD_PORT_ID, &name, 1, id);
+}
+
+// a dead name notification for the port a name stands for, sent to the receive right named notify
+int machc_request_dead_name(uint32_t name, uint32_t notify)
+{
+	uint32_t a[2] = { name, notify };
+	return simple(MACHD_REQUEST_NOTIFY, a, 2, NULL);
+}
+
+int machc_set_registered(const uint32_t names[3])
+{
+	return simple(MACHD_SET_REGISTERED, names, 3, NULL);
+}
+
+int machc_get_registered(uint32_t names[3])
+{
+	int fd = connection(), r;
+	uint32_t len = 0;
+
+	if (fd < 0)
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	r = call_on(fd, MACHD_GET_REGISTERED, NULL, 0, NULL, 0, names, 12, &len);
+	return r < 0 ? MACHD_KERN_RESOURCE_SHORTAGE : r;
 }
 
 int machc_peek(uint32_t name)
