@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "darwin_syscalls.h"
 #include "semaphores.h"
 
 #define MAX_SEMAPHORES 4096
@@ -51,7 +52,7 @@ int semaphore_new(int32_t value, uint32_t *name)
 		pthread_mutex_unlock(&free_lock);
 		i = atomic_fetch_add(&used, 1);
 		if (i >= MAX_SEMAPHORES) {
-			fprintf(stderr, "pdlinux: out of semaphores, %u made and none freed\n", (unsigned)MAX_SEMAPHORES);
+			pd_log("pdlinux: out of semaphores, %u made and none freed\n", (unsigned)MAX_SEMAPHORES);
 			return KERN_RESOURCE_SHORTAGE;
 		}
 	}

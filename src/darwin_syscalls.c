@@ -8,6 +8,7 @@
 #include <sys/time.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdio_ext.h>
@@ -27,6 +28,7 @@
 
 #include "attrlist.h"
 #include "darwin_syscalls.h"
+#include "drm.h"
 #include "mach_kernel.h"
 #include "semaphores.h"
 #include "signals.h"
@@ -164,6 +166,28 @@ static long raw(long number, long a, long b, long c, long d, long e, long f)
 static const char *pd_root;
 static int trace;
 
+// PDLINUX_LOG=file: diagnostics go there, a program's own terminal stays free of them
+void pd_log(const char *fmt, ...)
+{
+	static int fd = -2;
+	char line[1024];
+	va_list ap;
+
+	if (fd == -2) {
+		const char *name = getenv("PDLINUX_LOG");
+		fd = name && name[0] ? open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+	}
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	if ((size_t)n >= sizeof(line))
+		n = sizeof(line) - 1;
+	if (write(fd >= 0 ? fd : 2, line, (size_t)n) < 0)
+		return;
+}
+
 // Darwin's AT_FDCWD is -2 in a 32-bit int, the register holds 0xfffffffe
 
 static int semaphore_signal_one(uint32_t name)
@@ -220,10 +244,10 @@ static long kevent_compat(long *a, int wide, const struct timespec *ts)
 	long n = darwin_kevent_fd((int)a[0], ch, nch, a[3] ? ev : NULL, nev, timeout);
 	if (trace) {
 		for (int i = 0; i < nch; i++)
-			fprintf(stderr, "pdlinux:   kq %ld change ident %llx filter %d flags %x fflags %x\n", a[0],
+			pd_log("pdlinux:   kq %ld change ident %llx filter %d flags %x fflags %x\n", a[0],
 			        (unsigned long long)ch[i].ident, ch[i].filter, ch[i].flags, ch[i].fflags);
 		for (long i = 0; i < n; i++)
-			fprintf(stderr, "pdlinux:   kq %ld event ident %llx filter %d flags %x fflags %x data %lld\n", a[0],
+			pd_log("pdlinux:   kq %ld event ident %llx filter %d flags %x fflags %x data %lld\n", a[0],
 			        (unsigned long long)ev[i].ident, ev[i].filter, ev[i].flags, ev[i].fflags, (long long)ev[i].data);
 	}
 	for (long i = 0; i < n; i++)
@@ -438,6 +462,7 @@ static long darwin_fork(void)
 }
 
 static long darwin_execve(const char *path, char **argv, char **envp);
+static const char *chdir_path(const char *path, char *buf, size_t size);
 static const char *rooted(const char *path, char *buf, size_t size);
 
 // posix_spawn's attributes and actions, in xnu's layouts (bsd/sys/spawn_internal.h): the args descriptor is
@@ -505,7 +530,7 @@ static void spawn_apply(const uint8_t *attr, const uint8_t *fa, size_t fa_size)
 				if (fd >= 0 && fd < 1024)
 					keep[fd] = 1;
 				break;
-			case 5: raw(SYS_chdir, (long)rooted((const char *)(act + 8), buf, sizeof(buf)), 0, 0, 0, 0, 0); break;
+			case 5: raw(SYS_chdir, (long)chdir_path((const char *)(act + 8), buf, sizeof(buf)), 0, 0, 0, 0, 0); break;
 			case 6: raw(SYS_fchdir, fd, 0, 0, 0, 0, 0); break;
 			}
 		}
@@ -596,10 +621,183 @@ static void make_parents(char *path)
 		}
 }
 
+
+// the host's filesystem is a volume of its own: /Volumes/Linux/<p> is the host's /<p>
+#define LINUX_VOLUME "/Volumes/Linux"
+
+static int path_under(const char *p, const char *dir)
+{
+	size_t n = strlen(dir);
+	return !strncmp(p, dir, n) && (p[n] == 0 || p[n] == '/');
+}
+
+// "." and ".." components removed from an absolute path, ".." at the top stays at the top
+static void collapse(const char *in, char *out, size_t size)
+{
+	size_t len = 0;
+	const char *p = in;
+
+	out[0] = 0;
+	while (*p) {
+		while (*p == '/')
+			p++;
+		const char *e = p;
+		while (*e && *e != '/')
+			e++;
+		size_t n = (size_t)(e - p);
+		if (n == 2 && p[0] == '.' && p[1] == '.') {
+			while (len > 0 && out[len - 1] != '/')
+				len--;
+			if (len > 0)
+				len--;
+			out[len] = 0;
+		} else if (n > 0 && !(n == 1 && p[0] == '.') && len + n + 2 < size) {
+			out[len++] = '/';
+			memcpy(out + len, p, n);
+			len += n;
+			out[len] = 0;
+		}
+		p = e;
+	}
+	if (len == 0)
+		strcpy(out, "/");
+}
+
+// a host path as the guest sees it: below the root it is the root's own path, in the state directory it is /var
+// or /private, anything else is on the Linux volume
+static const char *guest_path(const char *host, char *out, size_t size)
+{
+	static char canon_root[4096], canon_state[4096];
+	char tmp[4096];
+	const char *roots[2];
+	size_t n;
+
+	if (!host || host[0] != '/')
+		return host;
+	snprintf(tmp, sizeof(tmp), "%s", host);
+	n = strlen(tmp);
+	if (n > 10 && !strcmp(tmp + n - 10, " (deleted)"))
+		tmp[n - 10] = 0;
+	if (pd_root) {
+		if (!canon_root[0] && !realpath(pd_root, canon_root))
+			snprintf(canon_root, sizeof(canon_root), "%s", pd_root);
+		roots[0] = pd_root, roots[1] = canon_root;
+		for (int i = 0; i < 2; i++)
+			if (path_under(tmp, roots[i])) {
+				const char *rest = tmp + strlen(roots[i]);
+				snprintf(out, size, "%s", *rest ? rest : "/");
+				return out;
+			}
+	}
+	if (!canon_state[0] && !realpath(state(), canon_state))
+		snprintf(canon_state, sizeof(canon_state), "%s", state());
+	roots[0] = state(), roots[1] = canon_state;
+	for (int i = 0; i < 2; i++)
+		if (path_under(tmp, roots[i])) {
+			const char *rest = tmp + strlen(roots[i]);
+			if (!*rest)
+				snprintf(out, size, "/");
+			else if (path_under(rest, "/var") || path_under(rest, "/Volumes") || path_under(rest, "/Library/Preferences") ||
+			         path_under(rest, "/dev"))
+				snprintf(out, size, "%s", rest);
+			else
+				snprintf(out, size, "/private%s", rest);
+			return out;
+		}
+	snprintf(out, size, "%s%s", LINUX_VOLUME, !strcmp(tmp, "/") ? "" : tmp);
+	return out;
+}
+
+// where a guest path really is, for a relative one the working directory is looked at too
+static int on_linux_volume(const char *host_path)
+{
+	char real[4096], guest[4096];
+
+	if (!realpath(host_path, real))
+		snprintf(real, sizeof(real), "%s", host_path);
+	guest_path(real, guest, sizeof(guest));
+	return path_under(guest, LINUX_VOLUME);
+}
+
+// Darwin's statfs naming the mount: the root is "/", the host's filesystem the Linux volume
+static void mount_fixup(char *out, int linux_volume)
+{
+	uint32_t flags, fsid;
+
+	memcpy(&flags, out + 64, 4);
+	memcpy(&fsid, out + 48, 4);
+	if (linux_volume) {
+		strcpy(out + 88, LINUX_VOLUME);
+		strcpy(out + 1112, "linux");
+		fsid ^= 0x4c696e78;
+		memcpy(out + 48, &fsid, 4);
+		flags |= 0x1000;
+	} else
+		flags |= 0x1000 | 0x4000;
+	memcpy(out + 64, &flags, 4);
+}
+
+// getfsstat64(buf, bufsize): the PureDarwin root and the Linux volume, 2168 bytes each
+static long darwin_getfsstat(char *buf, long bufsize)
+{
+	long max = bufsize / 2168, n = 0;
+
+	if (!buf)
+		return 2;
+	for (int i = 0; i < 2 && n < max; i++) {
+		if (darwin_statfs64(i == 0 && pd_root ? pd_root : "/", -1, buf + n * 2168) != 0)
+			continue;
+		mount_fixup(buf + n * 2168, i == 1);
+		n++;
+	}
+	return n;
+}
+
+// chdir: a relative path with ".." is worked out on the guest's own path, so the root and the volume are tops
+static const char *chdir_path(const char *path, char *buf, size_t size)
+{
+	char cwd[4096], guest[4096], joined[8192];
+	ssize_t n;
+
+	if (!path || path[0] == '/' || !strstr(path, ".."))
+		return rooted(path, buf, size);
+	n = readlink("/proc/self/cwd", cwd, sizeof(cwd) - 1);
+	if (n <= 0)
+		return rooted(path, buf, size);
+	cwd[n] = 0;
+	guest_path(cwd, guest, sizeof(guest));
+	snprintf(joined, sizeof(joined), "%s%s%s", guest, strcmp(guest, "/") ? "/" : "", path);
+	collapse(joined, guest, sizeof(guest));
+	return rooted(guest, buf, size);
+}
+
 static const char *rooted(const char *path, char *buf, size_t size)
 {
+	char clean[4096];
+	const char *orig = path;
+
 	if (path == NULL || path[0] != '/')
 		return path;
+	// ".." never leaves the root nor the Linux volume's top, it is settled in the guest's own path
+	if (strstr(path, "/.") && strlen(path) < sizeof(clean)) {
+		collapse(path, clean, sizeof(clean));
+		path = clean;
+	}
+	if (path_under(path, LINUX_VOLUME)) {
+		const char *rest = path + sizeof(LINUX_VOLUME) - 1;
+		snprintf(buf, size, "%s", *rest ? rest : "/");
+		return buf;
+	}
+	// /Volumes is a directory of the state directory, its Linux entry links to the host's root for relative lookups
+	if (!strcmp(path, "/Volumes") || !strcmp(path, "/Volumes/")) {
+		snprintf(buf, size, "%s/Volumes/Linux", state());
+		make_parents(buf);
+		struct stat st;
+		if (lstat(buf, &st) != 0)
+			symlink("/", buf);
+		snprintf(buf, size, "%s/Volumes", state());
+		return buf;
+	}
 	// /var, /private and /Library/Preferences go to the state directory, filled on first use from the root
 	if (!strncmp(path, "/var/", 5) || !strcmp(path, "/var") || !strncmp(path, "/private/", 9) ||
 	    !strncmp(path, "/Library/Preferences", 20)) {
@@ -621,10 +819,19 @@ static const char *rooted(const char *path, char *buf, size_t size)
 			close(fd);
 		return buf;
 	}
+	const char *host = orig;
+	if (path != orig) {
+		snprintf(buf, size, "%s", clean);
+		host = buf;
+	}
 	if (pd_root == NULL)
-		return path;
-	snprintf(buf, size, "%s%s", pd_root, path);
-	return faccessat(AT_FDCWD, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 ? buf : path;
+		return host;
+	char *root_buf = alloca(size);
+	snprintf(root_buf, size, "%s%s", pd_root, path);
+	if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
+		return host;
+	snprintf(buf, size, "%s", root_buf);
+	return buf;
 }
 
 // a path relative to a directory descriptor opened on the PureDarwin root or below it: the lookup has to go
@@ -632,20 +839,18 @@ static const char *rooted(const char *path, char *buf, size_t size)
 static const char *rooted_at(long fd, const char *path, char *buf, size_t size, long *fdout)
 {
 	*fdout = dirfd(fd);
-	if (!path || path[0] == '/' || *fdout == AT_FDCWD || !pd_root)
+	if (!path || path[0] == '/' || *fdout == AT_FDCWD)
 		return rooted(path, buf, size);
-	char link[48], target[2048], guest[4096];
+	char link[48], target[2048], guest[4096], joined[8192];
 	snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)*fdout);
 	ssize_t n = readlink(link, target, sizeof(target) - 1);
-	size_t rl = strlen(pd_root);
-	if (n <= 0)
+	if (n <= 0 || target[0] != '/')
 		return path;
 	target[n] = 0;
-	if (strncmp(target, pd_root, rl) != 0 || (target[rl] != 0 && target[rl] != '/'))
-		return path;
-	snprintf(guest, sizeof(guest), "%s/%s", target + rl, path);
+	guest_path(target, guest, sizeof(guest));
+	snprintf(joined, sizeof(joined), "%s%s%s", guest, strcmp(guest, "/") ? "/" : "", path);
 	*fdout = AT_FDCWD;
-	return rooted(guest, buf, size);
+	return rooted(joined, buf, size);
 }
 
 // extended attributes: Darwin names are plain, Linux wants a namespace, so they live under "user."
@@ -911,6 +1116,7 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 	case 1: case 2: case 3: return raw(SYS_fcntl, fd, cmd, arg, 0, 0, 0);
 	case 4: return raw(SYS_fcntl, fd, F_SETFL, linux_open_flags(arg), 0, 0, 0);
 	case 67: return raw(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg, 0, 0, 0);
+	case 0x5044: return pdlinux_same_file((int)fd, (int)arg); // F_PD_SAMEFILE, mesa's two-fd check
 	case 7: case 8: case 9: { // F_GETLK, F_SETLK, F_SETLKW: Darwin's struct flock orders its fields and lock types otherwise
 		struct darwin_flock {
 			int64_t start, len;
@@ -926,20 +1132,24 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 		}
 		return r;
 	}
-	case 50: { // F_GETPATH: a MAXPATHLEN buffer
-		char link[64];
+	case 50: case 102: { // F_GETPATH, F_GETPATH_NOFIRMLINK: a MAXPATHLEN buffer, the path as the guest names it
+		char link[64], host[4096], guest[4096];
 		snprintf(link, sizeof(link), "/proc/self/fd/%ld", fd);
-		long n = raw(SYS_readlink, (long)link, arg, 1023, 0, 0, 0);
+		long n = raw(SYS_readlink, (long)link, (long)host, sizeof(host) - 1, 0, 0, 0);
 		if (n < 0)
 			return n;
-		((char *)arg)[n] = 0;
+		host[n] = 0;
+		guest_path(host, guest, sizeof(guest));
+		if (strlen(guest) >= 1024)
+			return -ERANGE;
+		strcpy((char *)arg, guest);
 		return 0;
 	}
 	// code-signature registration and caching hints: nothing here checks signatures
-	case 48: case 59: case 61: case 97: case 98: case 99: case 102:
+	case 48: case 59: case 61: case 97: case 98: case 99:
 		return 0;
 	default:
-		fprintf(stderr, "pdlinux: fcntl command %ld not emulated yet\n", cmd);
+		pd_log("pdlinux: fcntl command %ld not emulated yet\n", cmd);
 		return -EINVAL;
 	}
 }
@@ -1122,7 +1332,18 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 75: return 0; // madvise: advice only
 	case 92: case 406: return darwin_fcntl(a[0], a[1], a[2]);
-	case 220: return darwin_getattrlist(-1, rooted((const char *)a[0], buf, sizeof(buf)), (const void *)a[1], (void *)a[2], a[3], a[4]);
+	case 220: { // getattrlist: the name is the guest's last component, the host's root is "Linux" on the volume
+		const char *guest = (const char *)a[0], *slash = guest ? strrchr(guest, '/') : NULL;
+		const char *name = guest && guest[0] == '/' && slash && slash[1] && strcmp(slash + 1, ".") && strcmp(slash + 1, "..") ? slash + 1 : NULL;
+		return darwin_getattrlist_named(-1, rooted(guest, buf, sizeof(buf)), name, (const void *)a[1], (void *)a[2], a[3], a[4]);
+	}
+	case 221: return darwin_setattrlist(-1, AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), (const void *)a[1], (const void *)a[2], a[3], a[4]);
+	case 222: return darwin_setattrlist((int)a[0], 0, NULL, (const void *)a[1], (const void *)a[2], a[3], a[4]);
+	case 524: {
+		long afd;
+		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
+		return darwin_setattrlist(-1, (int)afd, ap, (const void *)a[2], (const void *)a[3], a[4], a[5]);
+	}
 	case 228: return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
 	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
@@ -1236,7 +1457,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 520: case 521: // terminate_with_payload, abort_with_payload: the reason string is in the payload
 		if (getenv("PDLINUX_TRACE_ABORT"))
 			abort_report(uc);
-		fprintf(stderr, "pdlinux: the program aborted (namespace %ld, code 0x%lx)\n", a[1], a[2]);
+		pd_log("pdlinux: the program aborted (namespace %ld, code 0x%lx)\n", a[1], a[2]);
 		raw(SYS_exit_group, 134, 0, 0, 0, 0, 0);
 		return 0;
 	case 46: return darwin_sigaction((int)a[0], (const void *)a[1], (void *)a[2]);
@@ -1374,7 +1595,9 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 29: case 403: return darwin_recvfrom((int)a[0], (void *)a[1], a[2], (int)a[3], (void *)a[4], (uint32_t *)a[5]);
 	case 133: case 413: return darwin_sendto((int)a[0], (const void *)a[1], a[2], (int)a[3], (const void *)a[4], (uint32_t)a[5], rooted);
 	case 134: return raw(SYS_shutdown, a[0], a[1], 0, 0, 0, 0);
-	case 12: return raw(SYS_chdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 12: return raw(SYS_chdir, (long)chdir_path((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 124: return raw(SYS_fchmod, a[0], a[1], 0, 0, 0, 0); // fchmod
+	case 242: case 245: return -ENOTTY; // fsctl, ffsctl: no file system here has controls
 	case 13: return raw(SYS_fchdir, a[0], 0, 0, 0, 0, 0);
 	case 137: return raw(SYS_rmdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
 	case 147: return raw(SYS_setsid, 0, 0, 0, 0, 0, 0);
@@ -1412,7 +1635,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 381: return -ENOSYS; // __mac_syscall: no MAC policies here
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read
-	case 347: return 0; // getfsstat64: no mounts reported yet
+	case 347: return darwin_getfsstat((char *)a[0], a[1]);
+	case 426: return darwin_getfsstat((char *)a[0], a[1]);
 	case 202: return darwin_sysctl((const int *)a[0], (unsigned)a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
 	case 274: return darwin_sysctlbyname((const char *)a[0], a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
 	case 41: return raw(SYS_dup, a[0], 0, 0, 0, 0, 0);
@@ -1421,15 +1645,29 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			darwin_kevent_fd_closed((int)a[1]);
 		return raw(SYS_dup2, a[0], a[1], 0, 0, 0, 0);
 	case 344: return darwin_getdirentries64((int)a[0], (char *)a[1], a[2], (int64_t *)a[3]);
-	case 345: return darwin_statfs64(rooted((const char *)a[0], buf, sizeof(buf)), -1, (void *)a[1]);
-	case 346: return darwin_statfs64(NULL, (int)a[0], (void *)a[1]);
+	case 345: {
+		const char *host = rooted((const char *)a[0], buf, sizeof(buf));
+		long r = darwin_statfs64(host, -1, (void *)a[1]);
+		if (r == 0)
+			mount_fixup((char *)a[1], on_linux_volume(host));
+		return r;
+	}
+	case 346: {
+		char link[64], host[4096];
+		long r = darwin_statfs64(NULL, (int)a[0], (void *)a[1]);
+		snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)a[0]);
+		ssize_t n = readlink(link, host, sizeof(host) - 1);
+		if (r == 0)
+			mount_fixup((char *)a[1], n > 0 && (host[n] = 0, on_linux_volume(host)));
+		return r;
+	}
 	// proc_info(call, pid, flavor, arg, buffer, size)
 	case 336: return darwin_proc_info(a[0], a[1], a[2], a[3], (void *)a[4], (size_t)a[5], pid_in, pid_out);
 	case 427: case 550:
 		// sysctl, sysctlbyname, proc_info, getattrlist, fsgetpath, map_with_linking_np: not here yet
 		return -ENOTSUP;
 	default:
-		fprintf(stderr, "pdlinux: Darwin system call %ld not emulated yet\n", number);
+		pd_log("pdlinux: Darwin system call %ld not emulated yet\n", number);
 		return -ENOSYS;
 	}
 }
@@ -1481,7 +1719,7 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		uint32_t flags = a[1] ? *(uint32_t *)a[1] : 0;
 		long kr = machc_alloc((flags & 0x10) != 0, (uint32_t *)a[3]);
 		if (kr)
-			fprintf(stderr, "pdlinux: mach_port_construct failed with %ld\n", kr);
+			pd_log("pdlinux: mach_port_construct failed with %ld\n", kr);
 		return kr;
 	}
 	case 25: // mach_port_destruct(task, name, send right delta, guard)
@@ -1582,6 +1820,16 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		return KERN_SUCCESS;
 	}
 	case 59: sched_yield(); return 0; // swtch_pri
+	case 60: sched_yield(); return 1; // swtch
+	case 61: { // thread_switch(thread, option, time): a wait option sleeps the milliseconds, the others give the cpu up
+		long option = a[1], ms = a[2];
+		if ((option == 2 || option == 4) && ms > 0) {
+			struct timespec t = { ms / 1000, (ms % 1000) * 1000000 };
+			nanosleep(&t, NULL);
+		} else
+			sched_yield();
+		return KERN_SUCCESS;
+	}
 	case 33: return semaphore_signal_name((uint32_t)a[0], 0); // semaphore_signal
 	case 34: return semaphore_signal_name((uint32_t)a[0], 1); // semaphore_signal_all
 	case 36: return semaphore_wait_name((uint32_t)a[0], -1); // semaphore_wait
@@ -1626,7 +1874,7 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		return 0;
 	}
 	default:
-		fprintf(stderr, "pdlinux: Mach trap %ld not emulated yet\n", number);
+		pd_log("pdlinux: Mach trap %ld not emulated yet\n", number);
 		return KERN_FAILURE;
 	}
 }
@@ -1664,7 +1912,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 	(void)sig;
 	dispatch_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
 	if (trace)
-		fprintf(stderr, "pdlinux: [%d] %s %ld (%lx, %lx, %lx, %lx, %lx, %lx) from %llx\n", (int)gettid(), cls == DARWIN_CLASS_MACH ? "trap" : "call",
+		pd_log("pdlinux: [%d] %s %ld (%lx, %lx, %lx, %lx, %lx, %lx) from %llx\n", (int)gettid(), cls == DARWIN_CLASS_MACH ? "trap" : "call",
 		        number, a[0], a[1], a[2], a[3], a[4], a[5], (unsigned long long)r[REG_RIP]);
 	if (cls == DARWIN_CLASS_UNIX) {
 		// rdx is the second result: 0 unless the call sets it (pipe's write end, fork's child flag)
@@ -1672,27 +1920,27 @@ static void on_sigsys(int sig, siginfo_t *si, void *ctx)
 		ret = unix_call(number, a, uc);
 		record_call(cls, number, ret);
 		if (trace)
-			fprintf(stderr, "pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
+			pd_log("pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
 	} else if (cls == DARWIN_CLASS_MACHDEP) {
 		// 3 is thread_fast_set_cthread_self64: Darwin keeps a thread's TSD at %gs, Linux lets a thread set its own %gs base
 		if (number == 3)
 			ret = raw(SYS_arch_prctl, ARCH_SET_GS_CODE, a[0], 0, 0, 0, 0);
 		else {
-			fprintf(stderr, "pdlinux: machine-dependent call %ld not emulated yet\n", number);
+			pd_log("pdlinux: machine-dependent call %ld not emulated yet\n", number);
 			ret = -ENOSYS;
 		}
 		if (trace)
-			fprintf(stderr, "pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
+			pd_log("pdlinux: [%d]   -> %ld\n", (int)gettid(), ret);
 	} else if (cls == DARWIN_CLASS_MACH) {
 		r[REG_RAX] = mach_call(number, a, uc);
 		record_call(cls, number, r[REG_RAX]);
 		if (trace && number != 15 && number != 47)
-			fprintf(stderr, "pdlinux: [%d]   -> %llx\n", (int)gettid(), (unsigned long long)r[REG_RAX]);
+			pd_log("pdlinux: [%d]   -> %llx\n", (int)gettid(), (unsigned long long)r[REG_RAX]);
 		if (trace && number == 15)
-			fprintf(stderr, "pdlinux:   -> %llx, address %llx\n", (unsigned long long)r[REG_RAX], (unsigned long long)*(uint64_t *)a[1]);
+			pd_log("pdlinux:   -> %llx, address %llx\n", (unsigned long long)r[REG_RAX], (unsigned long long)*(uint64_t *)a[1]);
 		if (trace && number == 47) {
 			const int32_t *m = (const int32_t *)a[0];
-			fprintf(stderr, "pdlinux:   -> %llx, reply bits %x size %d remote %x local %x id %d: %d %d %d %d %d\n",
+			pd_log("pdlinux:   -> %llx, reply bits %x size %d remote %x local %x id %d: %d %d %d %d %d\n",
 			        (unsigned long long)r[REG_RAX], m[0], m[1], m[2], m[3], m[5], m[8], m[9], m[10], m[11], m[12]);
 		}
 		in_call = NULL;
@@ -1745,7 +1993,7 @@ static void describe(const char *what, unsigned long addr)
 		char path[400] = "";
 		if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %399s", &lo, &hi, &off, path) >= 3 && addr >= lo && addr < hi) {
 			const char *name = strrchr(path, '/');
-			fprintf(stderr, "pdlinux:   %s %lx = %s+0x%lx\n", what, addr, name ? name + 1 : (path[0] ? path : "?"), addr - lo + off);
+			pd_log("pdlinux:   %s %lx = %s+0x%lx\n", what, addr, name ? name + 1 : (path[0] ? path : "?"), addr - lo + off);
 			break;
 		}
 	}
@@ -1758,9 +2006,9 @@ static void abort_report(ucontext_t *uc)
 	greg_t *r = uc->uc_mcontext.gregs;
 	uint64_t *fp = (uint64_t *)r[REG_RBP];
 
-	fprintf(stderr, "pdlinux: [%d] abort\n", (int)getpid());
+	pd_log("pdlinux: [%d] abort\n", (int)getpid());
 	describe("rip", (unsigned long)r[REG_RIP]);
-	fprintf(stderr, "pdlinux:   thread %d, recent calls (class/number:result):", (int)gettid());
+	pd_log("pdlinux:   thread %d, recent calls (class/number:result):", (int)gettid());
 	for (unsigned i = 0, n = atomic_load(&recent_next); i < 40 && i < n; i++) {
 		unsigned slot = (n - 1 - i) % RECENT_TRAPS;
 		fprintf(stderr, " [%d]%d/%d:%lx", recent_traps[slot].tid, recent_traps[slot].cls, recent_traps[slot].number, recent_traps[slot].result);
@@ -1800,7 +2048,7 @@ static void on_dump(int sig, siginfo_t *si, void *ctx)
 		return;
 	}
 	if (in_call) {
-		fprintf(stderr, "pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)in_call->uc_mcontext.gregs[REG_RAX]);
+		pd_log("pdlinux: thread %d waits in call %lld\n", (int)gettid(), (long long)in_call->uc_mcontext.gregs[REG_RAX]);
 		abort_report(in_call);
 	}
 }
@@ -1833,29 +2081,29 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
 		snprintf(log, sizeof(log), "%s/var/log/pdlinux-crashes.log", state());
 		int lf = open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
 		if (lf >= 0) {
-			fprintf(stderr, "pdlinux: [%d %s] signal %d, address %p, report in %s\n", (int)getpid(), name, sig,
+			pd_log("pdlinux: [%d %s] signal %d, address %p, report in %s\n", (int)getpid(), name, sig,
 			        si->si_addr, log);
 			fflush(stderr);
 			dup2(lf, 2);
 			close(lf);
 		}
-		fprintf(stderr, "pdlinux: [%d %s] signal %d, address %p\n", (int)getpid(), name, sig, si->si_addr);
+		pd_log("pdlinux: [%d %s] signal %d, address %p\n", (int)getpid(), name, sig, si->si_addr);
 	}
 	describe("rip", (unsigned long)r[REG_RIP]);
 	{
 		stack_t cur_ss;
 		sigaltstack(NULL, &cur_ss);
-		fprintf(stderr, "pdlinux:   blocked %lx, altstack flags %d, rax %llx rdi %llx rbx %llx\n", *(unsigned long *)&uc->uc_sigmask,
+		pd_log("pdlinux:   blocked %lx, altstack flags %d, rax %llx rdi %llx rbx %llx\n", *(unsigned long *)&uc->uc_sigmask,
 		        cur_ss.ss_flags, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBX]);
 	}
 	if (fp && ((uintptr_t)fp & 7) == 0 && (uintptr_t)fp > 0x1000 && getenv("PDLINUX_CRASH_CODE")) {
 		const uint8_t *ra = (const uint8_t *)fp[1];
-		fprintf(stderr, "pdlinux:   code before %p:", (const void *)ra);
+		pd_log("pdlinux:   code before %p:", (const void *)ra);
 		for (int i = -256; i < 16; i++)
 			fprintf(stderr, " %02x", ra[i]);
 		fprintf(stderr, "\n");
 	}
-	fprintf(stderr, "pdlinux:   thread %d, dispatch selector %d, recent calls (class/number:result):", (int)gettid(), selector_was);
+	pd_log("pdlinux:   thread %d, dispatch selector %d, recent calls (class/number:result):", (int)gettid(), selector_was);
 	for (unsigned i = 0, n = atomic_load(&recent_next); i < 40 && i < n; i++) {
 		unsigned slot = (n - 1 - i) % RECENT_TRAPS;
 		fprintf(stderr, " [%d]%d/%d:%lx", recent_traps[slot].tid, recent_traps[slot].cls, recent_traps[slot].number, recent_traps[slot].result);

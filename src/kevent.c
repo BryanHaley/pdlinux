@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "darwin_syscalls.h"
 #include "kevent.h"
 #include "machc.h"
 #include "threads.h"
@@ -328,7 +329,7 @@ static int proc_exited(struct knote *k)
 		exited = !f || (paren && (paren[2] == 'Z' || paren[2] == 'X'));
 	}
 	if (exited && getenv("PDLINUX_TRACE_PROC"))
-		fprintf(stderr, "pdlinux: [%d] exit of pid %llu (host %ld)\n", (int)getpid(), (unsigned long long)k->ev.ident, lp);
+		pd_log("pdlinux: [%d] exit of pid %llu (host %ld)\n", (int)getpid(), (unsigned long long)k->ev.ident, lp);
 	return exited;
 }
 
@@ -516,7 +517,7 @@ static long changes_on(uint64_t wl, const struct kevent_qos_s *changes, int ncha
 	for (int i = 0; i < nchanges; i++) {
 		int err = apply(0, wl, &changes[i]);
 		if (getenv("PDLINUX_TRACE"))
-			fprintf(stderr, "pdlinux:   kevent wl %llx ident %llx filter %d flags %x fflags %x data %lld qos %x -> %d\n",
+			pd_log("pdlinux:   kevent wl %llx ident %llx filter %d flags %x fflags %x data %lld qos %x -> %d\n",
 			        (unsigned long long)wl, (unsigned long long)changes[i].ident, changes[i].filter, changes[i].flags, changes[i].fflags,
 			        (long long)changes[i].data, changes[i].qos, err);
 		if ((err || (changes[i].flags & EV_RECEIPT)) && out && nerr < nout) {

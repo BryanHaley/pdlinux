@@ -3,6 +3,7 @@
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 #
 # desktop-x11.sh start ROOT     boot ROOT, nothing of the PureDarwin desktop shell starts: no Dock, no Finder desktop, no wallpaper
+# desktop-x11.sh shell [ARG...]   zsh -l in the foreground on this terminal, the guest's own environment
 # desktop-x11.sh stop           end what start began
 # desktop-x11.sh run APP [ARG...]   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator, or an absolute path
 #
@@ -26,7 +27,9 @@ setsid=$(command -v setsid) || { echo "$(basename "$0"): setsid not found" >&2; 
 guestenv() { # root, then the extra NAME=value pairs
 	local keep=() v
 	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
-	[ -z "${XAUTHORITY:-}" ] || keep+=("XAUTHORITY=$XAUTHORITY")
+	# the X cookie: the guests home is not the hosts, so name the host file explicitly
+	local xauth=${XAUTHORITY:-$HOME/.Xauthority}
+	[ ! -r "$xauth" ] || keep+=("XAUTHORITY=$xauth")
 	env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
 		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
 		DISPLAY=${DISPLAY:?set DISPLAY} PD_WINDOWSERVER=x11 ${keep[@]+"${keep[@]}"} "${@:2}"
@@ -89,11 +92,18 @@ run)
 	shift
 	launch "$root" "$@"
 	;;
+shell)
+	# an interactive login shell in the foreground on the caller's terminal, the desktop must be running
+	root=${PD_ROOT:?set PD_ROOT to the tree given to start}
+	shift
+	# the host's cwd is on the Linux volume for the guest, and the terminal stays free of diagnostics and app output
+	guestenv "$root" PWD="/Volumes/Linux$PWD" PDLINUX_LOG="${PDLINUX_LOG:-$run/pdlinux.log}" PD_APP_LOG_DIR="${PD_APP_LOG_DIR:-$run}" PATH=/bin:/sbin:/usr/bin:/usr/sbin "$loader" "$root/bin/zsh" -l "$@"
+	;;
 stop)
 	stop
 	;;
 *)
-	sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 	;;
 esac

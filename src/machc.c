@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "darwin_syscalls.h"
 #include "machc.h"
 #include "machd.h"
 
@@ -114,7 +115,7 @@ static int connection(void)
 		close(conn);
 	conn = open_socket();
 	if (conn < 0) {
-		fprintf(stderr, "pdlinux: cannot reach the Mach broker (errno %d)\n", errno);
+		pd_log("pdlinux: cannot reach the Mach broker (errno %d)\n", errno);
 		return -1;
 	}
 	pthread_mutex_lock(&init_lock);
@@ -144,7 +145,7 @@ static int connection(void)
 	uint32_t args[2] = { task_id, (uint32_t)getpid() };
 	int attach = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL);
 	if (attach != 0) {
-		fprintf(stderr, "pdlinux: the Mach broker refused a thread of task %u (%d)\n", task_id, attach);
+		pd_log("pdlinux: the Mach broker refused a thread of task %u (%d)\n", task_id, attach);
 		return -1;
 	}
 	conn_task = task_id;
@@ -175,14 +176,14 @@ static int simple(uint32_t op, const uint32_t *args, int n, uint32_t *out)
 	uint32_t len;
 
 	if (fd < 0) {
-		fprintf(stderr, "pdlinux: Mach broker call %u: no connection (task %u)\n", op, task_id);
+		pd_log("pdlinux: Mach broker call %u: no connection (task %u)\n", op, task_id);
 		return MACHD_KERN_RESOURCE_SHORTAGE;
 	}
 	int r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len);
 	if (r < 0)
-		fprintf(stderr, "pdlinux: Mach broker call %u failed on fd %d (errno %d)\n", op, fd, errno);
+		pd_log("pdlinux: Mach broker call %u failed on fd %d (errno %d)\n", op, fd, errno);
 	else if (r == MACHD_KERN_RESOURCE_SHORTAGE)
-		fprintf(stderr, "pdlinux: Mach broker call %u: resource shortage\n", op);
+		pd_log("pdlinux: Mach broker call %u: resource shortage\n", op);
 	return r < 0 ? MACHD_KERN_RESOURCE_SHORTAGE : r;
 }
 
@@ -291,7 +292,7 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 		for (uint32_t i = 24; i < size && n < sizeof(text) - 1; i++)
 			text[n++] = (w->msg[i] >= 32 && w->msg[i] < 127) ? (char)w->msg[i] : '.';
 		text[n] = 0;
-		fprintf(stderr, "pdlinux: [%d] send id %d to %x: %s\n", (int)getpid(), h->id, h->remote, text);
+		pd_log("pdlinux: [%d] send id %d to %x: %s\n", (int)getpid(), h->id, h->remote, text);
 	}
 	w->sender_uid = (uint32_t)uid_out(getuid());
 	w->sender_gid = (uint32_t)gid_out(getgid());

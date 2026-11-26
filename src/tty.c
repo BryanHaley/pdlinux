@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "drm.h"
 #include "tty.h"
 
 // a flag present on both sides: Darwin's bit, Linux's bit
@@ -200,5 +201,5 @@ long darwin_ioctl(int fd, unsigned long req, void *arg, long (*pid_in)(long), lo
 	case D_FIOCLEX: return sys(SYS_fcntl, fd, 2, 1); // F_SETFD, FD_CLOEXEC
 	case D_FIONCLEX: return sys(SYS_fcntl, fd, 2, 0);
 	}
-	return -ENOTTY;
+	return pdlinux_drm_ioctl(fd, req, arg);
 }

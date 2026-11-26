@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "attrlist.h"
 
@@ -70,6 +72,12 @@ static uint32_t objtype(mode_t m)
 }
 
 long darwin_getattrlist(int fd, const char *path, const void *attrlist, void *buf, size_t size, unsigned long options)
+{
+	return darwin_getattrlist_named(fd, path, NULL, attrlist, buf, size, options);
+}
+
+long darwin_getattrlist_named(int fd, const char *path, const char *name, const void *attrlist, void *buf, size_t size,
+                              unsigned long options)
 {
 	const struct attrlist *al = attrlist;
 	struct stat st;
@@ -154,7 +162,9 @@ long darwin_getattrlist(int fd, const char *path, const void *attrlist, void *bu
 	if (name_ref) {
 		// the last component, as the name of the object
 		const char *p = "";
-		if (fd < 0) {
+		if (name) {
+			p = name;
+		} else if (fd < 0) {
 			const char *slash = strrchr(path, '/');
 			p = slash && slash[1] ? slash + 1 : path;
 		}
@@ -170,5 +180,56 @@ long darwin_getattrlist(int fd, const char *path, const void *attrlist, void *bu
 	if (*length > size)
 		return -ERANGE; // the caller's buffer is too small: Darwin fills in what fits and the length it needed
 	memcpy(buf, out, *length);
+	return 0;
+}
+
+// the attributes setattrlist(2) takes, packed in bit order: times are timespecs, the rest 32-bit words
+long darwin_setattrlist(int fd, int dirfd, const char *path, const void *attrlist, const void *buf, size_t size,
+                        unsigned long options)
+{
+	const struct attrlist *al = attrlist;
+	const uint8_t *p = buf;
+	struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
+	uint32_t owner = (uint32_t)-1, group = (uint32_t)-1, mode = (uint32_t)-1, bit;
+	int flags = options & FSOPT_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0;
+	size_t left = size;
+
+	if (al->bitmapcount != ATTR_BIT_MAP_COUNT)
+		return -EINVAL;
+	if (al->vol || al->dir || al->file || al->fork)
+		return -ENOTSUP;
+	// each attribute and its size: creation, modification, change, access and backup times, finder info, owner,
+	// group, access mask, flags
+	static const struct { uint32_t bit; size_t size; } order[] = {
+		{ 0x200, 16 }, { 0x400, 16 }, { 0x800, 16 }, { 0x1000, 16 }, { 0x2000, 16 }, { 0x4000, 32 },
+		{ 0x8000, 4 }, { 0x10000, 4 }, { 0x20000, 4 }, { 0x40000, 4 },
+	};
+	for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+		bit = order[i].bit;
+		if (!(al->common & bit))
+			continue;
+		if (left < order[i].size)
+			return -EINVAL;
+		if (bit == 0x400)
+			memcpy(&times[1], p, 16);
+		else if (bit == 0x1000)
+			memcpy(&times[0], p, 16);
+		else if (bit == 0x8000)
+			memcpy(&owner, p, 4);
+		else if (bit == 0x10000)
+			memcpy(&group, p, 4);
+		else if (bit == 0x20000)
+			memcpy(&mode, p, 4);
+		p += order[i].size, left -= order[i].size;
+	}
+	if (al->common & ~(0x200u | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000))
+		return -ENOTSUP;
+	if ((al->common & (0x400 | 0x1000)) && (fd >= 0 ? futimens(fd, times) : utimensat(dirfd, path, times, flags)) != 0)
+		return -errno;
+	if ((owner != (uint32_t)-1 || group != (uint32_t)-1) &&
+	    (fd >= 0 ? fchown(fd, owner, group) : fchownat(dirfd, path, owner, group, flags)) != 0 && errno != EPERM)
+		return -errno;
+	if (mode != (uint32_t)-1 && (fd >= 0 ? fchmod(fd, mode & 07777) : fchmodat(dirfd, path, mode & 07777, 0)) != 0)
+		return -errno;
 	return 0;
 }

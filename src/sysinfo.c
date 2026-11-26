@@ -16,6 +16,7 @@
 #include <stdlib.h>
 
 #include "commpage.h"
+#include "drm.h"
 #include "machc.h"
 #include "sysinfo.h"
 
@@ -78,7 +79,15 @@ static int lookup(const char *name, struct value *v)
 		*v = (struct value){ I32, NULL, 4096 };
 	else if (!strcmp(name, "hw.memsize"))
 		*v = (struct value){ I64, NULL, mem };
-	else
+	else if (!strncmp(name, "kern.pd_dri.", 12)) {
+		int i = 0;
+		const char *str = NULL;
+		int r = pdlinux_drm_sysctl(name, &i, &str);
+
+		if (r != 0)
+			return r;
+		*v = str ? (struct value){ STR, str, 0 } : (struct value){ I32, NULL, i };
+	} else
 		return -ENOENT;
 	return 0;
 }

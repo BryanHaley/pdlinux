@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <x86intrin.h>
 
+#include "darwin_syscalls.h"
 #include "commpage.h"
 
 // offsets and bits from xnu's osfmk/i386/cpu_capabilities.h
@@ -124,7 +125,7 @@ void commpage_map(void)
 	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 
 	if (page == MAP_FAILED || (uint64_t)page != COMMPAGE_BASE) {
-		fprintf(stderr, "pdlinux: cannot map the commpage at %llx\n", COMMPAGE_BASE);
+		pd_log("pdlinux: cannot map the commpage at %llx\n", COMMPAGE_BASE);
 		return;
 	}
 	uint64_t caps = capabilities((unsigned)ncpus);

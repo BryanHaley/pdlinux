@@ -10,4 +10,7 @@ void darwin_syscalls_start(void);
 // from now on the program's syscall instructions trap into the emulation
 void darwin_syscalls_block(void);
 
+// a diagnostic line: stderr, or the file named by PDLINUX_LOG so a program's own terminal stays quiet
+void pd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 #endif

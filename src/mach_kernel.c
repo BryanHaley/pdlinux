@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "darwin_syscalls.h"
 #include "commpage.h"
 #include "mach_kernel.h"
 #include "machc.h"
@@ -173,7 +174,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 	uint32_t remote = copy.remote;
 
 	if (trace)
-		fprintf(stderr, "pdlinux:   message %d to port %x\n", copy.id, remote);
+		pd_log("pdlinux:   message %d to port %x\n", copy.id, remote);
 	// the IOKit main port is there to be asked and has no devices to show
 	if (remote == IO_MASTER_PORT_NAME)
 		return reply_simple(buf, &copy, KERN_IO_UNSUPPORTED);
@@ -181,7 +182,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 	case HOST_INFO_ID:
 		if (trace) {
 			const int32_t *body = (const int32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
-			fprintf(stderr, "pdlinux:   host_info flavor %d count %d, request size %u bits %x\n", body[0], body[1], copy.size, copy.bits);
+			pd_log("pdlinux:   host_info flavor %d count %d, request size %u bits %x\n", body[0], body[1], copy.size, copy.bits);
 		}
 		return host_info(buf, &copy);
 	case HOST_GET_IO_MASTER_ID:
@@ -228,7 +229,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		if (machc_get_special((uint32_t)body[0], &name) != 0)
 			name = 0;
 		if (trace)
-			fprintf(stderr, "pdlinux:   task_get_special_port %d -> %x\n", body[0], name);
+			pd_log("pdlinux:   task_get_special_port %d -> %x\n", body[0], name);
 		return reply_port_right(buf, &copy, name);
 	}
 	case TASK_SET_SPECIAL_PORT_ID: { // task_set_special_port(task, which, port): the port arrives as a descriptor
@@ -237,7 +238,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		int32_t which = *(const int32_t *)(b + 4 + 12 + sizeof(struct ndr_record));
 		int kr = machc_set_special((uint32_t)which, name);
 		if (trace)
-			fprintf(stderr, "pdlinux:   task_set_special_port %d %x -> %d\n", which, name, kr);
+			pd_log("pdlinux:   task_set_special_port %d %x -> %d\n", which, name, kr);
 		return reply_simple(buf, &copy, kr);
 	}
 	case 3211: { // mach_port_get_set_status(task, set): the members as an out-of-line array of names
@@ -378,7 +379,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 	case 3420: // task_policy_set
 		return reply_simple(buf, &copy, KERN_SUCCESS);
 	default:
-		fprintf(stderr, "pdlinux: Mach message %d to port %x not answered yet\n", copy.id, remote);
+		pd_log("pdlinux: Mach message %d to port %x not answered yet\n", copy.id, remote);
 		return reply_simple(buf, &copy, MIG_BAD_ID);
 	}
 }
