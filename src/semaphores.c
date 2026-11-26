@@ -158,15 +158,46 @@ long psynch_mutexdrop(uint64_t mutex)
 	return 0;
 }
 
-// psynch condition variables: a signal or broadcast bumps the condition's counter and wakes sleepers; a waiter
-// returns one count (PTHRW_INC) when woken, a spurious EINTR when its short sleep ends first, which cond_wait allows
+// psynch condition variables, as libpthread uses them: each waiter registers in user space with a ticket, the cv's L
+// count after its own increment, and then makes the system call; a signal passes the L count as the signaller sees it,
+// which includes waiters that have not reached the system call yet. The kernel side keeps S, how far the signals have
+// come: a waiter is satisfied once S has reached its ticket, so a signal that lands before the wait is not lost, and a
+// broadcast takes S to L. The tickets and S count in PTHRW_INC steps and wrap
 #define PTHRW_INC 0x100
+#define PTHRW_COUNT_MASK 0xffffff00u
+#define CV_SLOTS 4096
 
-long psynch_cvwait(uint64_t cv, uint64_t mutex, uint64_t mugen, int64_t sec, int32_t nsec)
+static struct cv_state {
+	_Atomic uint64_t addr;
+	_Atomic int32_t s;
+} cv_table[CV_SLOTS];
+
+static struct cv_state *cv_state(uint64_t cv)
 {
-	_Atomic int32_t *c = psynch_slot(cv);
-	int32_t seen = atomic_load(c);
-	struct timespec slice = { 0, 5000000 }, now, end;
+	for (unsigned probe = 0; probe < CV_SLOTS; probe++) {
+		struct cv_state *e = &cv_table[((cv >> 3) + probe) % CV_SLOTS];
+		uint64_t a = atomic_load(&e->addr);
+
+		if (a == cv)
+			return e;
+		if (a == 0 && atomic_compare_exchange_strong(&e->addr, &a, cv))
+			return e;
+		if (atomic_load(&e->addr) == cv)
+			return e;
+	}
+	return &cv_table[(cv >> 3) % CV_SLOTS];
+}
+
+static int cv_reached(int32_t s, uint32_t ticket)
+{
+	return (int32_t)(((uint32_t)s & PTHRW_COUNT_MASK) - ticket) >= 0;
+}
+
+long psynch_cvwait(uint64_t cv, uint64_t lsgen, uint64_t mutex, uint64_t mugen, int64_t sec, int32_t nsec)
+{
+	struct cv_state *c = cv_state(cv);
+	uint32_t ticket = (uint32_t)lsgen & PTHRW_COUNT_MASK;
+	struct timespec now, end;
 	int timed = sec > 0 || nsec > 0;
 
 	// the mutex was given up in user space, its waiters are told here
@@ -178,26 +209,43 @@ long psynch_cvwait(uint64_t cv, uint64_t mutex, uint64_t mugen, int64_t sec, int
 		if (end.tv_nsec >= 1000000000)
 			end.tv_sec++, end.tv_nsec -= 1000000000;
 	}
-	for (int i = 0; i < 400; i++) {
-		long r = syscall(SYS_futex, (int32_t *)c, FUTEX_WAIT_PRIVATE, seen, &slice, NULL, 0);
-		if (atomic_load(c) != seen || (r == 0 && atomic_load(c) != seen))
-			return PTHRW_INC;
-		if (r != 0 && errno == EAGAIN)
+	for (;;) {
+		int32_t s = atomic_load(&c->s);
+		struct timespec rel, *wait = NULL;
+
+		// S far ahead of the ticket is what a condition variable reused at this address leaves behind: start over
+		if (cv_reached(s, ticket) && (int32_t)(((uint32_t)s & PTHRW_COUNT_MASK) - ticket) > 0x100000) {
+			atomic_compare_exchange_strong(&c->s, &s, (int32_t)(ticket - PTHRW_INC));
+			continue;
+		}
+		if (cv_reached(s, ticket))
 			return PTHRW_INC;
 		if (timed) {
 			clock_gettime(CLOCK_MONOTONIC, &now);
-			if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec))
+			rel.tv_sec = end.tv_sec - now.tv_sec, rel.tv_nsec = end.tv_nsec - now.tv_nsec;
+			if (rel.tv_nsec < 0)
+				rel.tv_sec--, rel.tv_nsec += 1000000000;
+			if (rel.tv_sec < 0)
 				return -ETIMEDOUT;
+			wait = &rel;
 		}
+		syscall(SYS_futex, (int32_t *)&c->s, FUTEX_WAIT_PRIVATE, s, wait, NULL, 0);
 	}
-	return -EINTR;
 }
 
-long psynch_cvsignal(uint64_t cv, int all)
+// lsgen is the signaller's S and L, L in the low half
+long psynch_cvsignal(uint64_t cv, uint64_t lsgen, int all)
 {
-	_Atomic int32_t *c = psynch_slot(cv);
+	struct cv_state *c = cv_state(cv);
+	uint32_t l = (uint32_t)lsgen & PTHRW_COUNT_MASK;
+	int32_t s = atomic_load(&c->s), n;
 
-	atomic_fetch_add(c, 1);
-	syscall(SYS_futex, (int32_t *)c, FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, NULL, NULL, 0);
+	do {
+		// no waiter the signaller knows of is left to signal
+		if ((int32_t)(l - ((uint32_t)s & PTHRW_COUNT_MASK)) <= 0)
+			return 0;
+		n = all ? (int32_t)l : (int32_t)(((uint32_t)s & PTHRW_COUNT_MASK) + PTHRW_INC);
+	} while (!atomic_compare_exchange_weak(&c->s, &s, n));
+	syscall(SYS_futex, (int32_t *)&c->s, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0);
 	return 0;
 }

@@ -8,6 +8,13 @@
 
 // a new entry of size bytes: the name of a send right to it, or a Mach error
 int memobj_create(uint64_t size, uint32_t *name);
+// a new entry whose pages are a dma-buf (one the GPU can use, from /dev/udmabuf): the same, or a Mach error, KERN_NOT_SUPPORTED when
+// the host has no udmabuf
+int memobj_create_gpu(uint64_t size, uint32_t *name);
+// a new descriptor of the dma-buf behind a GPU entry, -1 for other entries
+int memobj_dmabuf(uint32_t name);
+// open("/dev/pdmem/<name in hex>"): the dma-buf of a GPU entry as a descriptor, for the host's GL to import. -2 for paths that are not this
+int memobj_open_path(const char *path);
 // maps an entry, or anonymous memory for a null name, into this process; a Mach error or 0
 int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot);
 

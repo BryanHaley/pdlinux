@@ -30,6 +30,7 @@
 
 #include "attrlist.h"
 #include "darwin_syscalls.h"
+#include "memobj.h"
 #include "drm.h"
 #include "mach_kernel.h"
 #include "semaphores.h"
@@ -108,6 +109,7 @@ static long darwin_errno(long linux_errno)
 }
 
 static const char *rooted(const char *path, char *buf, size_t size);
+static const char *rooted_base(const char *path, char *buf, size_t size);
 
 static long darwin_xattr(long number, long *a, char *buf, size_t size);
 
@@ -820,7 +822,7 @@ static const char *root_leak(const char *name, size_t n)
 	return keep;
 }
 
-static const char *rooted(const char *path, char *buf, size_t size)
+static const char *rooted_base(const char *path, char *buf, size_t size)
 {
 	char clean[4096];
 	const char *orig = path;
@@ -903,6 +905,124 @@ static const char *rooted(const char *path, char *buf, size_t size)
 		return host;
 	snprintf(buf, size, "%s", root_buf);
 	return buf;
+}
+
+// symlinks with an absolute target store a guest path, which the host kernel would resolve against its own root: a
+// path that is not found is walked here, each link followed with an absolute target mapped through the guest's root
+static __thread int rooted_nofollow; // the caller acts on a link itself: lstat, readlink, unlink, rename
+
+static int walk_links(const char *in, char *out, size_t size)
+{
+	char path[4096], prefix[4096], target[4096], next[4096], mapped[4096];
+	int loops = 0;
+
+	snprintf(path, sizeof(path), "%s", in);
+	for (;;) {
+		int changed = 0;
+		const char *p = path;
+		prefix[0] = 0;
+		while (*p && !changed) {
+			while (*p == '/')
+				p++;
+			const char *e = strchr(p, '/');
+			size_t cl = e ? (size_t)(e - p) : strlen(p);
+			if (!cl)
+				break;
+			size_t pl = strlen(prefix);
+			if (pl + cl + 2 >= sizeof(prefix))
+				return -1;
+			prefix[pl] = '/';
+			memcpy(prefix + pl + 1, p, cl);
+			prefix[pl + 1 + cl] = 0;
+			p += cl;
+			if (!*p && rooted_nofollow)
+				break;
+			struct stat st;
+			if (lstat(prefix, &st) != 0 || !S_ISLNK(st.st_mode))
+				continue;
+			ssize_t n = readlink(prefix, target, sizeof(target) - 1);
+			if (n <= 0)
+				continue;
+			target[n] = 0;
+			if (++loops > 40)
+				return -2;
+			if (target[0] == '/') {
+				const char *m = rooted_base(target, mapped, sizeof(mapped));
+				snprintf(next, sizeof(next), "%s%s", m, p);
+			} else {
+				prefix[pl] = 0;
+				snprintf(next, sizeof(next), "%s/%s%s", prefix, target, p);
+			}
+			snprintf(path, sizeof(path), "%s", next);
+			changed = 1;
+		}
+		if (!changed)
+			break;
+	}
+	if (loops == 0)
+		return -1;
+	
+	snprintf(out, size, "%s", path);
+	return 0;
+}
+
+// a path the kernel answers with ELOOP: a link to itself, for a walk that ran out of links to follow
+static const char *loop_path(char *buf, size_t size)
+{
+	struct stat st;
+
+	snprintf(buf, size, "%s/.pdlinux-loop", state());
+	if (lstat(buf, &st) != 0 && symlink(".pdlinux-loop", buf) != 0 && errno != EEXIST)
+		return NULL;
+	return buf;
+}
+
+static const char *rooted(const char *path, char *buf, size_t size)
+{
+	int nofollow = rooted_nofollow;
+	char fixed[4096];
+
+	// a relative path keeps going from the working directory, a link with a guest target on the way is walked too
+	if (path && path[0] && path[0] != '/') {
+		char cwd[4096], full[8192];
+
+		rooted_nofollow = 0;
+		if (faccessat(AT_FDCWD, path, F_OK, nofollow ? AT_SYMLINK_NOFOLLOW : 0) == 0 || errno != ENOENT)
+			return path;
+		if (!getcwd(cwd, sizeof(cwd)) || snprintf(full, sizeof(full), "%s/%s", cwd, path) >= (int)sizeof(full))
+			return path;
+		rooted_nofollow = nofollow;
+		int w = walk_links(full, fixed, sizeof(fixed));
+		rooted_nofollow = 0;
+		if (w == 0 && strlen(fixed) < size) {
+			snprintf(buf, size, "%s", fixed);
+			return buf;
+		}
+		if (w == -2 && loop_path(buf, size))
+			return buf;
+		return path;
+	}
+	rooted_nofollow = 0;
+	const char *r = rooted_base(path, buf, size);
+
+	if (r != buf || faccessat(AT_FDCWD, r, F_OK, nofollow ? AT_SYMLINK_NOFOLLOW : 0) == 0 || errno != ENOENT)
+		return r;
+	rooted_nofollow = nofollow;
+	int w = walk_links(r, fixed, sizeof(fixed));
+	rooted_nofollow = 0;
+	if (w == 0 && strlen(fixed) < size) {
+		snprintf(buf, size, "%s", fixed);
+		return buf;
+	}
+	if (w == -2 && loop_path(buf, size))
+		return buf;
+	return r;
+}
+
+static const char *rooted_nf(const char *path, char *buf, size_t size)
+{
+	rooted_nofollow = 1;
+	return rooted(path, buf, size);
 }
 
 // the PureDarwin root as one directory: a descriptor open on it is told apart by device and inode
@@ -1316,6 +1436,20 @@ static int host_run(const char *prog, char *const argv[], char *const env[], cha
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// a path of the root or the state directory as the guest names it, anything else unchanged
+const char *pdlinux_guest_path_in_root(const char *host, char *out, size_t size)
+{
+	char tmp[4096];
+
+	if (!pd_root)
+		pd_root = getenv("PDLINUX_ROOT");
+	const char *g = guest_path(host, tmp, sizeof(tmp));
+	if (!strncmp(g, LINUX_VOLUME "/", sizeof(LINUX_VOLUME)) && strncmp(host, LINUX_VOLUME, sizeof(LINUX_VOLUME) - 1))
+		g = host;
+	snprintf(out, size, "%s", g);
+	return out;
+}
+
 void pdlinux_register_schemes(const char *given)
 {
 	char exe_real[4096];
@@ -1445,6 +1579,40 @@ void pdlinux_register_schemes(const char *given)
 		char *da[] = { "xdg-mime", "default", desk, mime, NULL };
 		host_run(xdgmime, da, env, NULL, 0);
 	}
+}
+
+// a symlink's absolute target is a guest path, which the host kernel would resolve against its own root: it is stored as
+// the host path it maps to, and read back as the guest path, so the link works for the guest and for the host
+static const char *link_target_store(const char *target, char *out, size_t size)
+{
+	if (!target || target[0] != '/')
+		return target;
+	const char *m = rooted(target, out, size);
+	return m;
+}
+
+static long link_target_read(long number, long a0, long a1, long a2, long a3)
+{
+	char host[4096], guest[4096];
+	long n = number == 58 ? raw(SYS_readlink, a0, (long)host, sizeof(host) - 1, 0, 0, 0)
+	                      : raw(SYS_readlinkat, a0, a1, (long)host, sizeof(host) - 1, 0, 0);
+	size_t cap = (size_t)(number == 58 ? a2 : a3);
+	char *dst = (char *)(number == 58 ? a1 : a2);
+
+	if (n < 0)
+		return n;
+	host[n] = 0;
+	const char *r = host;
+	if (host[0] == '/' && strncmp(host, LINUX_VOLUME, sizeof(LINUX_VOLUME) - 1)) {
+		const char *g = guest_path(host, guest, sizeof(guest));
+		if (strncmp(g, LINUX_VOLUME "/", sizeof(LINUX_VOLUME)) != 0 || !strncmp(host, "/Volumes/", 9))
+			r = g;
+	}
+	size_t len = strlen(r);
+	if (len > cap)
+		len = cap;
+	memcpy(dst, r, len);
+	return (long)len;
 }
 
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there
@@ -1680,8 +1848,14 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return raw(SYS_unlink, (long)shm, 0, 0, 0, 0, 0);
 		return raw(SYS_openat, AT_FDCWD, (long)shm, linux_open_flags(a[1]) | O_CLOEXEC, a[2], 0, 0);
 	}
-	case 5: case 398:
+	case 5: case 398: {
+		// /dev/pdmem/<entry>: the dma-buf behind a GPU memory entry
+		int pm = memobj_open_path((const char *)a[0]);
+
+		if (pm != -2)
+			return pm >= 0 ? pm : -ENOENT;
 		return raw(SYS_openat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), linux_open_flags(a[1]), a[2], 0, 0);
+	}
 	// the fd-relative calls: Darwin's AT_ flags are EACCESS 0x10, SYMLINK_NOFOLLOW 0x20, SYMLINK_FOLLOW 0x40, REMOVEDIR 0x80
 	case 9: { // link(from, to)
 		char buf2[2048];
@@ -1690,8 +1864,8 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 465: { // renameat(fromfd, from, tofd, to)
 		char buf2[2048];
-		return raw(SYS_renameat, dirfd(a[0]), (long)rooted((const char *)a[1], buf, sizeof(buf)), dirfd(a[2]),
-		           (long)rooted((const char *)a[3], buf2, sizeof(buf2)), 0, 0);
+		return raw(SYS_renameat, dirfd(a[0]), (long)rooted_nf((const char *)a[1], buf, sizeof(buf)), dirfd(a[2]),
+		           (long)rooted_nf((const char *)a[3], buf2, sizeof(buf2)), 0, 0);
 	}
 	case 467: { // fchmodat(fd, path, mode, flags)
 		long afd;
@@ -1713,18 +1887,21 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 472: { // unlinkat(fd, path, flags)
 		long afd;
+		rooted_nofollow = 1;
 		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
 		return raw(SYS_unlinkat, afd, (long)ap, (a[2] & 0x80) ? AT_REMOVEDIR : 0, 0, 0, 0);
 	}
 	case 473: { // readlinkat(fd, path, buf, size)
 		long afd;
+		rooted_nofollow = 1;
 		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
-		return raw(SYS_readlinkat, afd, (long)ap, a[2], a[3], 0, 0);
+		return link_target_read(473, afd, (long)ap, a[2], a[3]);
 	}
 	case 474: { // symlinkat(target, fd, path)
 		long afd;
 		const char *ap = rooted_at(a[1], (const char *)a[2], buf, sizeof(buf), &afd);
-		return raw(SYS_symlinkat, a[0], afd, (long)ap, 0, 0, 0);
+		char tb[4096];
+		return raw(SYS_symlinkat, (long)link_target_store((const char *)a[0], tb, sizeof(tb)), afd, (long)ap, 0, 0, 0);
 	}
 	case 463: case 464: { // openat: a path relative to the root's descriptor is rooted like an absolute one
 		long afd;
@@ -1755,8 +1932,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
 		return raw(SYS_faccessat, afd, (long)ap, a[2], 0, 0, 0);
 	}
-	case 57: // symlink(target, path): the target is stored as given, the link goes under the root
-		return raw(SYS_symlink, a[0], (long)rooted((const char *)a[1], buf, sizeof(buf)), 0, 0, 0, 0);
+	case 57: { // symlink(target, path): an absolute target is stored as its host path, the link goes under the root
+		char tb[4096];
+		return raw(SYS_symlink, (long)link_target_store((const char *)a[0], tb, sizeof(tb)), (long)rooted((const char *)a[1], buf, sizeof(buf)), 0, 0, 0, 0);
+	}
 	case 15: return raw(SYS_chmod, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1] & 07777, 0, 0, 0, 0); // chmod
 	case 14: // mknod(path, mode, dev): FIFOs and plain files; device nodes are the host's business
 		if ((a[1] & 0170000) != 0010000 && (a[1] & 0170000) != 0100000 && (a[1] & 0170000) != 0)
@@ -1780,7 +1959,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		}
 		return r;
 	}
-	case 58: return raw(SYS_readlink, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], 0, 0, 0);
+	case 58: rooted_nofollow = 1; return link_target_read(58, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], a[2], 0);
 	// munmap and mprotect: Darwin truncates the address to its page and stretches the length to match, Linux refuses
 	case 73: case 74: {
 		long off = a[0] & 4095;
@@ -1842,11 +2021,13 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 332: return 0; // __pthread_markcancel: cancellation is delivered by the library, nothing is marked here
 	case 333: return -EINVAL; // __pthread_canceled: no thread is ever found cancelled by the kernel
 	case 338: case 340: // stat64 and lstat64
+		rooted_nofollow = number == 340;
 		return stat_into(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), number == 340 ? AT_SYMLINK_NOFOLLOW : 0,
 		                 (struct darwin_stat64 *)a[1]);
 	case 339: return stat_into((int)a[0], "", AT_EMPTY_PATH, (struct darwin_stat64 *)a[1]);
 	case 470: { // fstatat64, Darwin AT_SYMLINK_NOFOLLOW is 0x20
 		long afd;
+		rooted_nofollow = (a[3] & 0x20) != 0;
 		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
 		return stat_into(afd, ap, (a[3] & 0x20) ? AT_SYMLINK_NOFOLLOW : 0, (struct darwin_stat64 *)a[2]);
 	}
@@ -1882,10 +2063,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 301: return psynch_mutexwait(a[0], (uint32_t)a[1]); // psynch_mutexwait(mutex, mgen, ugen, tid, flags)
 	case 302: return psynch_mutexdrop(a[0]); // psynch_mutexdrop(mutex, mgen, ugen, tid, flags)
 	// psynch_cvbroad(cv, lsgen, udgen, flags, mutex, mugen, tid), psynch_cvsignal(cv, lsgen, ugen, thread, mutex, ...)
-	case 303: return psynch_cvsignal(a[0], 1);
-	case 304: return psynch_cvsignal(a[0], 0);
+	case 303: return psynch_cvsignal(a[0], a[1], 1);
+	case 304: return psynch_cvsignal(a[0], a[1], 0);
 	// psynch_cvwait(cv, lsgen, ugen, mutex, mugen, flags, sec, nsec): the last two are on the stack in Darwin's ABI
-	case 305: return psynch_cvwait(a[0], a[3], a[4], stack_arg(uc, 0), (int32_t)stack_arg(uc, 1));
+	case 305: return psynch_cvwait(a[0], a[1], a[3], a[4], stack_arg(uc, 0), (int32_t)stack_arg(uc, 1));
 	case 312: return 0; // psynch_cvclrprepost: nothing is preposted here
 	// kevent_qos(kq, changes, nchanges, events, nevents, data_out, data_available, flags): the workqueue kqueue (-1)
 	case 362: return darwin_kqueue();
@@ -2019,10 +2200,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return r > 0 ? pid_out(r) : r;
 	}
 	case 59: return darwin_execve((const char *)a[0], (char **)a[1], (char **)a[2]);
-	case 10: return raw(SYS_unlink, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 10: rooted_nofollow = 1; return raw(SYS_unlink, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
 	case 128: { // rename(from, to)
 		char buf2[2048];
-		return raw(SYS_rename, (long)rooted((const char *)a[0], buf, sizeof(buf)), (long)rooted((const char *)a[1], buf2, sizeof(buf2)), 0, 0, 0, 0);
+		return raw(SYS_rename, (long)rooted_nf((const char *)a[0], buf, sizeof(buf)), (long)rooted_nf((const char *)a[1], buf2, sizeof(buf2)), 0, 0, 0, 0);
 	}
 	// select(nfds, read, write, except, timeout): fd_set bits line up; Darwin's timeval is a long and an int
 	case 93: case 407: {
@@ -2066,9 +2247,22 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 124: return raw(SYS_fchmod, a[0], a[1], 0, 0, 0, 0); // fchmod
 	case 242: case 245: return -ENOTTY; // fsctl, ffsctl: no file system here has controls
 	case 13: return raw(SYS_fchdir, a[0], 0, 0, 0, 0, 0);
-	case 137: return raw(SYS_rmdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
+	case 137: rooted_nofollow = 1; return raw(SYS_rmdir, (long)rooted((const char *)a[0], buf, sizeof(buf)), 0, 0, 0, 0, 0);
 	case 147: return raw(SYS_setsid, 0, 0, 0, 0, 0, 0);
 	case 36: sync(); return 0;
+	case 100: { // getpriority(which, who): the nice value itself, where Linux's call answers 20 minus it
+		if (a[0] > 2)
+			return 0; // PRIO_DARWIN_THREAD, PROCESS, GPU: background policy has nothing to read here
+		long who = a[0] == 0 || a[0] == 1 ? pid_in(a[1]) : a[1];
+		long r = raw(SYS_getpriority, a[0], who == 0x7fffffff ? a[1] : who, 0, 0, 0, 0);
+		return r < 0 ? r : 20 - r;
+	}
+	case 96: { // setpriority(which, who, prio)
+		if (a[0] > 2)
+			return 0; // PRIO_DARWIN_BG and the like: a hint, nothing to apply
+		long who = a[0] == 0 || a[0] == 1 ? pid_in(a[1]) : a[1];
+		return raw(SYS_setpriority, a[0], who, a[2], 0, 0, 0);
+	}
 	case 243: case 80: // initgroups, setgroups: the groups of the process stay as they are rootless
 		if (rootless())
 			return 0;
@@ -2249,11 +2443,18 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 	case 20: return machc_move_member((uint32_t)a[1], (uint32_t)a[2], 0); // mach_port_move_member(task, member, set)
 	case 22: return machc_move_member((uint32_t)a[1], (uint32_t)a[2], 1); // mach_port_insert_member(task, name, set)
 	case 23: return machc_move_member((uint32_t)a[1], (uint32_t)a[2], 2); // mach_port_extract_member(task, name, set)
-	// mach_port_request_notification(task, name, id, sync, notify, poly, &previous): kept quiet, nothing is sent yet
-	case 77:
+	// mach_port_request_notification(task, name, id, sync, notify, poly, &previous)
+	case 77: {
+		uint32_t prev = 0;
+		long kr = 0;
+
+		if (machc_is_broker_name((uint32_t)a[1]) && (!a[4] || machc_is_broker_name((uint32_t)a[4])))
+			kr = machc_request_notification((uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4],
+			                                (uint32_t)a[5], &prev);
 		if (stack_arg(uc, 0))
-			*(uint32_t *)stack_arg(uc, 0) = 0;
-		return KERN_SUCCESS;
+			*(uint32_t *)stack_arg(uc, 0) = prev;
+		return kr;
+	}
 	case 10: { // vm_allocate(task, &addr, size, flags): VM_FLAGS_ANYWHERE is bit 0
 		uint64_t *addr = (uint64_t *)a[1];
 		void *p = mmap((a[3] & 1) ? NULL : (void *)*addr, a[2], PROT_READ | PROT_WRITE,
@@ -2650,7 +2851,7 @@ void darwin_syscalls_start(void)
 	sigaddset(&sys, SIGILL);
 	sigaddset(&sys, SIGBUS);
 	sigprocmask(SIG_UNBLOCK, &sys, NULL);
-	static char altstack[64 * 1024];
+	static char altstack[256 * 1024];
 	stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
 	struct kernel_sigaction ksa = {
 		.handler = on_sigsys,

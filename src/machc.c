@@ -547,11 +547,61 @@ int machc_port_id(uint32_t name, uint32_t *id)
 	return simple(MACHD_PORT_ID, &name, 1, id);
 }
 
-// a dead name notification for the port a name stands for, sent to the receive right named notify
-int machc_request_dead_name(uint32_t name, uint32_t notify)
+// mach_port_request_notification: a notification of kind id for the port a name stands for, sent to the port
+// notify names (0 cancels); previous gets a name for the send-once right to the port that had the request before
+int machc_request_notification(uint32_t name, uint32_t id, uint32_t sync, uint32_t notify, uint32_t disp, uint32_t *previous)
 {
-	uint32_t a[2] = { name, notify };
-	return simple(MACHD_REQUEST_NOTIFY, a, 2, NULL);
+	uint32_t a[5] = { name, id, sync, notify, disp };
+	return simple(MACHD_REQUEST_NOTIFY, a, 5, previous);
+}
+
+int machc_memfd_put(uint32_t name, int fd)
+{
+	int c = connection(), got;
+	struct machd_request rq = { MACHD_MEMFD_PUT, 4 };
+	struct iovec v[2] = { { &rq, sizeof(rq) }, { &name, 4 } };
+	char one = 0, ctl[CMSG_SPACE(sizeof(int))];
+	struct iovec v1 = { &one, 1 };
+	struct msghdr m = { .msg_iov = &v1, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+	struct machd_reply r;
+
+	if (c < 0)
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	memset(ctl, 0, sizeof(ctl));
+	struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+	h->cmsg_level = SOL_SOCKET;
+	h->cmsg_type = SCM_RIGHTS;
+	h->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(h), &fd, sizeof(int));
+	if (sendmsg(c, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 2 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + 4) || sendmsg(c, &m, MSG_NOSIGNAL) != 1)
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	got = (int)recv(c, &r, sizeof(r), MSG_WAITALL);
+	return got == (int)sizeof(r) ? r.status : MACHD_KERN_RESOURCE_SHORTAGE;
+}
+
+int machc_memfd_get(uint32_t name, int *fd)
+{
+	int c = connection();
+	struct machd_request rq = { MACHD_MEMFD_GET, 4 };
+	struct iovec v[2] = { { &rq, sizeof(rq) }, { &name, 4 } };
+	struct machd_reply r;
+	char ctl[CMSG_SPACE(sizeof(int))];
+	struct iovec rv = { &r, sizeof(r) };
+	struct msghdr m = { .msg_iov = &rv, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+
+	if (c < 0)
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	if (sendmsg(c, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 2 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + 4))
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	if (recvmsg(c, &m, MSG_CMSG_CLOEXEC | MSG_WAITALL) != (ssize_t)sizeof(r))
+		return MACHD_KERN_RESOURCE_SHORTAGE;
+	if (r.status != 0)
+		return r.status;
+	*fd = -1;
+	for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+		if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+			memcpy(fd, CMSG_DATA(h), sizeof(int));
+	return *fd >= 0 ? 0 : MACHD_KERN_RESOURCE_SHORTAGE;
 }
 
 int machc_set_registered(const uint32_t names[3])

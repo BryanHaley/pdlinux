@@ -27,7 +27,7 @@
 // libpthread passes its own stack and pthread_t with this flag, as it always does now
 #define PTHREAD_START_CUSTOM 0x01000000
 #define REDZONE 128
-#define TRAP_STACK (64 * 1024)
+#define TRAP_STACK (256 * 1024)
 
 extern __thread volatile char dispatch_selector;
 extern char pdlinux_allowed_start[], pdlinux_allowed_end[];

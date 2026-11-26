@@ -136,6 +136,91 @@ static uint32_t host_info(void *buf, const struct msg_header *req)
 	return MACH_MSG_SUCCESS;
 }
 
+// host_statistics64(host, flavor, &info, &count): load, memory and cpu tick counters from /proc, in Darwin's structures
+static uint32_t host_statistics(void *buf, const struct msg_header *req)
+{
+	const uint8_t *body = (const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record);
+	int32_t flavor = *(const int32_t *)body, count = *(const int32_t *)(body + 4);
+	uint32_t info[40];
+	int32_t n = 0;
+	unsigned long long mem[16] = { 0 };
+	char line[256];
+
+	memset(info, 0, sizeof(info));
+	FILE *f = fopen("/proc/meminfo", "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		unsigned long long kb;
+		if (sscanf(line, "MemFree: %llu", &kb) == 1) mem[0] = kb / 4;
+		else if (sscanf(line, "Active: %llu", &kb) == 1) mem[1] = kb / 4;
+		else if (sscanf(line, "Inactive: %llu", &kb) == 1) mem[2] = kb / 4;
+		else if (sscanf(line, "Unevictable: %llu", &kb) == 1) mem[3] = kb / 4;
+		else if (sscanf(line, "Cached: %llu", &kb) == 1) mem[4] = kb / 4;
+		else if (sscanf(line, "AnonPages: %llu", &kb) == 1) mem[5] = kb / 4;
+	}
+	if (f)
+		fclose(f);
+	switch (flavor) {
+	case 1: { // HOST_LOAD_INFO: avenrun then mach_factor, scaled by 1000
+		double l[3] = { 0, 0, 0 };
+		f = fopen("/proc/loadavg", "r");
+		if (f) {
+			if (fscanf(f, "%lf %lf %lf", &l[0], &l[1], &l[2]) != 3)
+				l[0] = l[1] = l[2] = 0;
+			fclose(f);
+		}
+		for (int i = 0; i < 3; i++)
+			info[i] = (uint32_t)(l[i] * 1000);
+		n = 6;
+		break;
+	}
+	case 2: // HOST_VM_INFO: the 32-bit form
+		info[0] = (uint32_t)mem[0], info[1] = (uint32_t)mem[1], info[2] = (uint32_t)mem[2], info[3] = (uint32_t)mem[3];
+		n = 15;
+		break;
+	case 3: { // HOST_CPU_LOAD_INFO: user, system, idle, nice ticks
+		unsigned long long u = 0, ni = 0, sy = 0, id = 0;
+		f = fopen("/proc/stat", "r");
+		if (f) {
+			if (fscanf(f, "cpu %llu %llu %llu %llu", &u, &ni, &sy, &id) != 4)
+				u = ni = sy = id = 0;
+			fclose(f);
+		}
+		info[0] = (uint32_t)u, info[1] = (uint32_t)sy, info[2] = (uint32_t)id, info[3] = (uint32_t)ni;
+		n = 4;
+		break;
+	}
+	case 4: // HOST_VM_INFO64: vm_statistics64, 38 words with 64-bit counters in pairs
+		info[0] = (uint32_t)mem[0], info[1] = (uint32_t)mem[1], info[2] = (uint32_t)mem[2], info[3] = (uint32_t)mem[3];
+		info[34] = (uint32_t)mem[4], info[35] = (uint32_t)mem[5];
+		n = 38;
+		break;
+	default:
+		return reply_simple(buf, req, KERN_INVALID_ARGUMENT);
+	}
+	if (n > count)
+		return reply_simple(buf, req, 0x8 /* KERN_NO_SPACE */);
+
+	struct {
+		struct msg_header head;
+		struct ndr_record ndr;
+		int32_t ret, count;
+		uint32_t info[40];
+	} *r = buf;
+	uint32_t reply_port = req->local;
+	int32_t id = req->id;
+
+	memset(r, 0, sizeof(*r));
+	r->head.bits = MACH_MSG_TYPE_PORT_SEND_ONCE << 8;
+	r->head.size = (uint32_t)(sizeof(struct msg_header) + sizeof(struct ndr_record) + 8 + 4 * n);
+	r->head.local = reply_port;
+	r->head.id = id + 100;
+	r->ndr = ndr;
+	r->ret = KERN_SUCCESS;
+	r->count = n;
+	memcpy(r->info, info, 4 * (size_t)n);
+	return MACH_MSG_SUCCESS;
+}
+
 // a reply carrying one send right: the complex form, a descriptor count then a port descriptor
 static uint32_t reply_port_right(void *buf, const struct msg_header *req, uint32_t name)
 {
@@ -330,6 +415,8 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->cnt = 1;
 		return MACH_MSG_SUCCESS;
 	}
+	case 219: // host_statistics64
+		return host_statistics(buf, &copy);
 	case 204: { // host_processor_info(host, flavor): PROCESSOR_CPU_LOAD_INFO, the ticks of every cpu, out of line
 		const int32_t *body = (const int32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
 		if (body[0] != 2)
@@ -421,7 +508,8 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		memcpy(&permission, b + 16, 4);
 		if (!(permission & 0x20000)) // MAP_MEM_NAMED_CREATE: entries of existing memory are not made here
 			return reply_simple(buf, &copy, 46);
-		kr = memobj_create(size, &name);
+		// 0x40000000 is ours: the pages are a dma-buf, for an IOSurface the GPU works in
+		kr = (permission & 0x40000000) ? memobj_create_gpu(size, &name) : memobj_create(size, &name);
 		if (kr != 0)
 			return reply_simple(buf, &copy, kr);
 		struct __attribute__((packed)) {
@@ -477,10 +565,40 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->address = address;
 		return MACH_MSG_SUCCESS;
 	}
+	case 3213: { // mach_port_request_notification(task, name, id, sync, notify): the previous right comes back as a port
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
+		uint32_t notify = *(const uint32_t *)(b + 4), disp = b[4 + 10];
+		uint32_t name = *(const uint32_t *)(b + 24), id = *(const uint32_t *)(b + 28), sync = *(const uint32_t *)(b + 32);
+		uint32_t prev = 0;
+		int kr = 0;
+
+		if (machc_is_broker_name(name) && (!notify || machc_is_broker_name(notify)))
+			kr = machc_request_notification(name, id, sync, notify, disp, &prev);
+		if (kr)
+			return reply_simple(buf, &copy, kr);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			uint32_t count;
+			uint32_t name, pad1;
+			uint16_t pad2;
+			uint8_t disposition, type;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSGH_BITS_COMPLEX | (MACH_MSG_TYPE_PORT_SEND_ONCE << 8);
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->count = 1;
+		r->name = prev;
+		r->disposition = MACH_MSG_TYPE_PORT_SEND_ONCE;
+		r->type = MACH_MSG_PORT_DESCRIPTOR;
+		return MACH_MSG_SUCCESS;
+	}
 	case 3218: // mach_port_set_attributes: queue limits and the like, nothing to keep here
 	case 3229: // mach_port_set_context
 	case 3420: // task_policy_set
 	case 414: // host_set_exception_ports: no host-wide exception handling to feed
+	case 3413: // task_set_exception_ports: exceptions reach the loader's own handlers, nothing to register
 		return reply_simple(buf, &copy, KERN_SUCCESS);
 	case 412: // host_get_special_port: this host keeps no special ports for callers
 		return reply_simple(buf, &copy, KERN_FAILURE);

@@ -41,6 +41,9 @@ struct port {
 	int used, receiver; // receiver task, -1 once the receive right is gone
 	int is_set, sets[MAX_PORT_SETS]; // a port set, or the sets a port belongs to, 0 for none
 	int notify_dead; // a port that gets a dead name notification when this one loses its receiver, 0 for none
+	int dead_task; // the task that asked for it: it hears of the name going away first
+	int notify_nosenders, notify_destroyed; // ports for no-senders and port-destroyed notifications, 0 for none
+	int nsend, mscount; // send rights alive, in names and in queued messages, and how many were ever made
 	int kobject; // a task port: the task it stands for (index + 1); messages to it are kernel calls, dropped here
 	int qlen;
 	struct msg *head, *tail;
@@ -69,6 +72,9 @@ struct waiter {
 
 static struct task tasks[MAX_TASKS];
 static struct port ports[MAX_PORTS];
+// the descriptor a memory entry of the GPU kind keeps, for whoever maps it
+static int memfds[MAX_PORTS];
+static char has_memfd[MAX_PORTS];
 static struct waiter waiters[MAX_CONNS];
 static int nwaiters;
 static int root_task;
@@ -128,17 +134,6 @@ static struct entry *new_entry(struct task *t, int port)
 }
 
 
-static void free_queue(struct port *p)
-{
-	while (p->head) {
-		struct msg *m = p->head;
-		p->head = m->next;
-		free(m);
-	}
-	p->tail = NULL;
-	p->qlen = 0;
-}
-
 // a right arriving in a task: the name it gets there; send rights to a port it already names share that name
 static uint32_t insert(struct task *t, int port, int disposition)
 {
@@ -169,6 +164,16 @@ static uint32_t insert(struct task *t, int port, int disposition)
 	return e->name;
 }
 
+// a right made here rather than carried by a message: a send right counts as one more
+static uint32_t insert_new(struct task *t, int port, int disposition)
+{
+	uint32_t name = insert(t, port, disposition);
+
+	if (name && disposition == MACHD_PORT_SEND)
+		ports[port].nsend++;
+	return name;
+}
+
 // a right leaving a sender under a disposition: the port id and what the receiver gets, or 0 for a bad right
 static int take(struct task *t, uint32_t name, int disp, int *result)
 {
@@ -181,6 +186,7 @@ static int take(struct task *t, uint32_t name, int disp, int *result)
 	case 19: // COPY_SEND
 		if (!(e->rights & RIGHT_SEND))
 			return 0;
+		ports[port].nsend++; // the copy travels with the message
 		*result = MACHD_PORT_SEND;
 		return port;
 	case 17: // MOVE_SEND
@@ -196,6 +202,8 @@ static int take(struct task *t, uint32_t name, int disp, int *result)
 	case 20: // MAKE_SEND
 		if (!(e->rights & RIGHT_RECEIVE))
 			return 0;
+		ports[port].nsend++;
+		ports[port].mscount++;
 		*result = MACHD_PORT_SEND;
 		return port;
 	case 21: // MAKE_SEND_ONCE
@@ -372,6 +380,139 @@ static void wake_waiters(int port_id)
 	}
 }
 
+// a notification the kernel would queue on a port: the header with the given id and a body after it
+static void queue_msg(int dest, int32_t id, const void *body, uint32_t blen, int complex)
+{
+	uint32_t len = (uint32_t)(sizeof(struct machd_wire) + sizeof(struct header) + blen);
+	struct msg *m = calloc(1, sizeof(*m) + len);
+
+	if (!m)
+		return;
+	m->len = len;
+	struct machd_wire *w = (struct machd_wire *)m->data;
+	struct header *h = (struct header *)w->msg;
+	w->msg_size = (uint32_t)sizeof(struct header) + blen;
+	w->dest_disp = MACHD_PORT_SEND_ONCE;
+	h->bits = complex ? 0x80000000u : 0;
+	h->size = w->msg_size;
+	h->remote = (uint32_t)dest;
+	h->id = id;
+	if (blen)
+		memcpy(w->msg + sizeof(struct header), body, blen);
+	struct port *p = &ports[dest];
+	if (p->tail)
+		p->tail->next = m;
+	else
+		p->head = m;
+	p->tail = m;
+	p->qlen++;
+	wake_waiters(dest);
+}
+
+static int live_port(int port)
+{
+	return port > 0 && port < MAX_PORTS && ports[port].used && ports[port].receiver >= 0;
+}
+
+// MACH_NOTIFY_NO_SENDERS: the last send right is gone, the body carries the make-send count
+static void send_dropped(int port)
+{
+	struct port *p = &ports[port];
+
+	if (p->nsend > 0)
+		return;
+	p->nsend = 0;
+	if (p->receiver < 0 || !p->notify_nosenders)
+		return;
+	int n = p->notify_nosenders;
+	p->notify_nosenders = 0;
+	if (!live_port(n))
+		return;
+	uint8_t body[12] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+	memcpy(body + 8, &p->mscount, 4);
+	if (btrace)
+		fprintf(stderr, "machd: no senders of port %d to port %d, make-send count %d\n", port, n, p->mscount);
+	queue_msg(n, 70, body, sizeof(body), 0);
+}
+
+static void unref_sends(int port, int n)
+{
+	if (port <= 0 || n <= 0)
+		return;
+	ports[port].nsend -= n;
+	send_dropped(port);
+}
+
+// MACH_NOTIFY_SEND_ONCE: a send-once right was destroyed without being used, the port it points at is told
+static void send_once_dropped(int port)
+{
+	if (!live_port(port))
+		return;
+	if (btrace)
+		fprintf(stderr, "machd: send-once right to port %d destroyed\n", port);
+	queue_msg(port, 71, NULL, 0, 0);
+}
+
+// MACH_NOTIFY_PORT_DELETED: the task that asked for a dead name notification dropped its name before the port died
+static void name_deleted(int ti, int port, uint32_t name)
+{
+	struct port *p = &ports[port];
+
+	if (!p->notify_dead || p->dead_task != ti || p->receiver < 0)
+		return;
+	int n = p->notify_dead;
+	p->notify_dead = 0;
+	if (!live_port(n))
+		return;
+	uint8_t body[12] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+	memcpy(body + 8, &name, 4);
+	queue_msg(n, 65, body, sizeof(body), 0);
+}
+
+// the rights a message that is thrown away was carrying
+static void drop_msg_rights(const struct msg *m)
+{
+	const struct machd_wire *w = (const struct machd_wire *)m->data;
+	const struct header *h = (const struct header *)w->msg;
+
+	if (h->local > 0 && h->local < MAX_PORTS) {
+		if (w->reply_disp == MACHD_PORT_SEND)
+			unref_sends((int)h->local, 1);
+		else if (w->reply_disp == MACHD_PORT_SEND_ONCE)
+			send_once_dropped((int)h->local);
+	}
+	if (h->bits & 0x80000000u) {
+		const uint8_t *d = w->msg + sizeof(struct header) + 4;
+		uint32_t count = *(const uint32_t *)(w->msg + sizeof(struct header));
+		for (uint32_t i = 0; i < count; i++) {
+			if (d[11] == 0) {
+				uint32_t id = *(const uint32_t *)d;
+				if (id > 0 && id < MAX_PORTS) {
+					if (d[10] == MACHD_PORT_SEND)
+						unref_sends((int)id, 1);
+					else if (d[10] == MACHD_PORT_SEND_ONCE)
+						send_once_dropped((int)id);
+				}
+				d += 12;
+			} else
+				d += 16;
+		}
+	}
+}
+
+static void free_queue(struct port *p)
+{
+	while (p->head) {
+		struct msg *m = p->head;
+		p->head = m->next;
+		p->qlen--;
+		drop_msg_rights(m);
+		free(m);
+	}
+	p->tail = NULL;
+	p->qlen = 0;
+}
+
 // a MIG call on another task's task port: the broker answers for the kernel. The calls launchd makes on its jobs'
 // task ports (exception ports, special ports, policies) succeed without effect here; anything else is MIG_BAD_ID.
 // The reply goes to the request's reply port the way a kernel reply would: header, NDR record, return code
@@ -495,6 +636,9 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	p->tail = m;
 	p->qlen++;
 	wake_waiters(dest);
+	// the destination right is used up by the send
+	if (dresult == MACHD_PORT_SEND)
+		unref_sends(dest, 1);
 	return 0;
 }
 
@@ -511,40 +655,47 @@ static void send_dead_name(int dead)
 	if (btrace)
 		fprintf(stderr, "machd: dead name of port %d to port %d (pid %d), name %x\n", dead, dest,
 		        tasks[ports[dest].receiver].dpid, e ? e->name : 0);
-	struct {
-		struct machd_wire w;
-		struct header h;
-		uint8_t ndr[8];
-		uint32_t name;
-	} r;
-	memset(&r, 0, sizeof(r));
-	r.w.msg_size = sizeof(struct header) + 12;
-	r.w.dest_disp = MACHD_PORT_SEND_ONCE;
-	r.h.size = r.w.msg_size;
-	r.h.remote = (uint32_t)dest;
-	r.h.id = 72; // MACH_NOTIFY_DEAD_NAME
-	r.ndr[4] = 1;
-	r.name = e ? e->name : 0;
-	struct msg *m = malloc(sizeof(*m) + sizeof(r));
-	if (!m)
-		return;
-	m->next = NULL;
-	m->len = sizeof(r);
-	memcpy(m->data, &r, sizeof(r));
-	struct port *p = &ports[dest];
-	if (p->tail)
-		p->tail->next = m;
-	else
-		p->head = m;
-	p->tail = m;
-	p->qlen++;
-	wake_waiters(dest);
+	uint8_t body[12] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+	uint32_t name = e ? e->name : 0;
+	memcpy(body + 8, &name, 4);
+	queue_msg(dest, 72, body, sizeof(body), 0); // MACH_NOTIFY_DEAD_NAME
 }
+
+// special and registered port slots each hold a send right: it counts, and goes when the slot changes
+static void slot_set(int *slot, int port)
+{
+	int old = *slot;
+
+	*slot = port;
+	if (port > 0)
+		ports[port].nsend++;
+	if (old > 0)
+		unref_sends(old, 1);
+}
+
+static int dying_task; // the task whose rights are being torn down, 0 for none
 
 static void destroy_receive(struct task *t, struct entry *e)
 {
 	struct port *p = &ports[e->port];
+	int nd = p->notify_destroyed;
 
+	// MACH_NOTIFY_PORT_DESTROYED: the receive right is handed over instead of dying, the queue stays with it
+	if (p->receiver != -1 && nd && live_port(nd) && ports[nd].receiver != dying_task) {
+		struct {
+			uint32_t count, name, pad1;
+			uint16_t pad2;
+			uint8_t disposition, type;
+		} __attribute__((packed)) body = { 1, (uint32_t)e->port, 0, 0, MACHD_PORT_RECEIVE, 0 };
+		p->notify_destroyed = 0;
+		p->receiver = -1;
+		e->rights &= ~RIGHT_RECEIVE;
+		if (!e->rights)
+			e->port = 0;
+		queue_msg(nd, 69, &body, sizeof(body), 1);
+		return;
+	}
+	p->notify_destroyed = 0;
 	if (p->receiver != -1 && p->notify_dead)
 		send_dead_name(e->port);
 	p->receiver = -1;
@@ -623,6 +774,10 @@ static void collect_ports(void)
 			char path[96];
 			snprintf(path, sizeof(path), "/dev/shm/pdlinux.%u.me%d", (unsigned)getuid(), p);
 			unlink(path);
+			if (has_memfd[p]) {
+				close(memfds[p]);
+				has_memfd[p] = 0;
+			}
 			free_queue(&ports[p]);
 			ports[p].used = 0;
 			for (int q = 1; q < MAX_PORTS; q++)
@@ -639,9 +794,27 @@ static void release_task(int ti)
 {
 	struct task *t = &tasks[ti];
 
+	dying_task = ti;
 	for (int n = 0; n < MAX_NAMES; n++)
 		if (t->names[n].port && (t->names[n].rights & RIGHT_RECEIVE))
 			destroy_receive(t, &t->names[n]);
+	dying_task = 0;
+	// what the task still held: send rights end, send-once rights are destroyed
+	for (int n = 0; n < MAX_NAMES; n++) {
+		struct entry *e = &t->names[n];
+		if (!e->port)
+			continue;
+		if (e->rights & RIGHT_SEND)
+			unref_sends(e->port, e->send_refs);
+		if (e->rights & RIGHT_SEND_ONCE)
+			send_once_dropped(e->port);
+	}
+	for (int w = 0; w < 8; w++) {
+		slot_set(&t->special[w], 0);
+		slot_set(&t->child_special[w], 0);
+	}
+	for (int w = 0; w < 3; w++)
+		slot_set(&t->registered[w], 0);
 	for (int n = 0; n < nwaiters; n++)
 		if (waiters[n].task == ti)
 			waiters[n--] = waiters[--nwaiters];
@@ -753,19 +926,22 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		if (a[2])
 			root_task = i;
 		if (parent > 0 && parent < MAX_TASKS && tasks[parent].used) {
-			memcpy(tasks[i].special, tasks[parent].special, sizeof(tasks[i].special));
-			memcpy(tasks[i].registered, tasks[parent].registered, sizeof(tasks[i].registered));
+			for (int w = 0; w < 8; w++)
+				slot_set(&tasks[i].special[w], tasks[parent].special[w]);
+			for (int w = 0; w < 3; w++)
+				slot_set(&tasks[i].registered[w], tasks[parent].registered[w]);
 			for (int w = 0; w < 8; w++)
 				if (tasks[parent].child_special[w]) {
 					// -1 is a snapshot of an empty slot
-					tasks[i].special[w] = tasks[parent].child_special[w] > 0 ? tasks[parent].child_special[w] : 0;
-					tasks[parent].child_special[w] = 0;
+					slot_set(&tasks[i].special[w], tasks[parent].child_special[w] > 0 ? tasks[parent].child_special[w] : 0);
+					slot_set(&tasks[parent].child_special[w], 0);
 				}
 		}
 		else if (root_task && root_task != i && tasks[root_task].used) {
-			memcpy(tasks[i].special, tasks[root_task].special, sizeof(tasks[i].special));
+			for (int w = 0; w < 8; w++)
+				slot_set(&tasks[i].special[w], tasks[root_task].special[w]);
 			if (root_bootstrap && ports[root_bootstrap].receiver >= 0)
-				tasks[i].special[4] = root_bootstrap;
+				slot_set(&tasks[i].special[4], root_bootstrap);
 		}
 		conn_task[fd] = i;
 		uint32_t id[2] = { (uint32_t)i, (uint32_t)tasks[i].dpid };
@@ -791,6 +967,8 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		if (a[0]) {
 			e->rights |= RIGHT_SEND;
 			e->send_refs = 1;
+			ports[port].nsend = 1;
+			ports[port].mscount = 1;
 		}
 		send_reply(fd, 0, &e->name, 4);
 		return;
@@ -803,6 +981,8 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		}
 		e->rights |= RIGHT_SEND;
 		e->send_refs++;
+		ports[e->port].nsend++;
+		ports[e->port].mscount++;
 		send_reply(fd, 0, NULL, 0);
 		return;
 	}
@@ -816,6 +996,8 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 		if (a[1] == 1 && delta < 0 && (e->rights & RIGHT_RECEIVE))
 			destroy_receive(t, e);
 		else if (a[1] == 0) {
+			int port = e->port, old = e->send_refs;
+			uint32_t name = e->name;
 			e->send_refs += delta;
 			if (e->send_refs <= 0) {
 				e->send_refs = 0;
@@ -824,8 +1006,16 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 				e->rights |= RIGHT_SEND;
 			if (!e->rights)
 				e->port = 0;
-		} else if (a[1] == 2 && delta < 0)
+			ports[port].nsend += e->send_refs - old;
+			if (!(e->rights & RIGHT_SEND) && old > 0)
+				name_deleted(ti, port, name);
+			if (e->send_refs < old)
+				send_dropped(port);
+		} else if (a[1] == 2 && delta < 0) {
+			int port = e->port;
 			e->port = 0;
+			send_once_dropped(port);
+		}
 		send_reply(fd, 0, NULL, 0);
 		return;
 	}
@@ -835,14 +1025,21 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			send_reply(fd, MACHD_KERN_INVALID_NAME, NULL, 0);
 			return;
 		}
-		if (e->rights & RIGHT_SEND_ONCE)
+		if (e->rights & RIGHT_SEND_ONCE) {
+			int port = e->port;
 			e->port = 0;
-		else if (e->rights & RIGHT_SEND) {
+			send_once_dropped(port);
+		} else if (e->rights & RIGHT_SEND) {
+			int port = e->port;
+			uint32_t name = e->name;
 			if (--e->send_refs <= 0) {
 				e->rights &= ~RIGHT_SEND;
 				if (!e->rights)
 					e->port = 0;
+				name_deleted(ti, port, name);
 			}
+			ports[port].nsend--;
+			send_dropped(port);
 		}
 		send_reply(fd, 0, NULL, 0);
 		return;
@@ -854,6 +1051,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			return;
 		}
 		e->send_refs += (int)a[1];
+		ports[e->port].nsend += (int)a[1];
 		if (e->send_refs <= 0)
 			e->rights &= ~RIGHT_SEND;
 		destroy_receive(t, e);
@@ -863,7 +1061,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 	case MACHD_SET_REGISTERED: { // up to three names, 0 for none: the ports mach_ports_lookup gives back
 		for (int w = 0; w < 3; w++) {
 			struct entry *e = a[w] ? by_name(t, a[w]) : NULL;
-			t->registered[w] = e ? e->port : 0;
+			slot_set(&t->registered[w], e ? e->port : 0);
 		}
 		send_reply(fd, 0, NULL, 0);
 		return;
@@ -871,30 +1069,111 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 	case MACHD_GET_REGISTERED: { // send rights to the registered ports, in this task's names
 		uint32_t names[3];
 		for (int w = 0; w < 3; w++)
-			names[w] = t->registered[w] ? insert(t, t->registered[w], MACHD_PORT_SEND) : 0;
+			names[w] = t->registered[w] ? insert_new(t, t->registered[w], MACHD_PORT_SEND) : 0;
 		send_reply(fd, 0, names, sizeof(names));
 		return;
 	}
-	case MACHD_REQUEST_NOTIFY: { // name, notify name (a receive right here): a dead name notification for the port
+	case MACHD_REQUEST_NOTIFY: { // name, id, sync, notify name (0 cancels), disposition: the previous notify port, as a name
 		struct entry *e = by_name(t, a[0]);
-		struct entry *n = by_name(t, a[1]);
-		if (!e || !n || !(n->rights & RIGHT_RECEIVE)) {
+		struct entry *n = a[3] ? by_name(t, a[3]) : NULL;
+		int np = 0, *slot, previous;
+		uint32_t prev = 0;
+		if (!e || !e->port) {
+			send_reply(fd, MACHD_KERN_INVALID_NAME, NULL, 0);
+			return;
+		}
+		if (a[3] && (!n || !(n->rights & (RIGHT_RECEIVE | RIGHT_SEND | RIGHT_SEND_ONCE)))) {
 			send_reply(fd, MACHD_KERN_INVALID_ARGUMENT, NULL, 0);
 			return;
 		}
-		ports[e->port].notify_dead = n->port;
+		struct port *pp = &ports[e->port];
+		// MACH_NOTIFY_SEND_POSSIBLE: queues here never fill up, so there is nothing to tell
+		if (a[1] == 66) {
+			send_reply(fd, 0, &prev, 4);
+			return;
+		}
+		switch (a[1]) {
+		case 72: slot = &pp->notify_dead; break; // MACH_NOTIFY_DEAD_NAME
+		case 70: slot = &pp->notify_nosenders; break; // MACH_NOTIFY_NO_SENDERS
+		case 69: slot = &pp->notify_destroyed; break; // MACH_NOTIFY_PORT_DESTROYED
+		default:
+			send_reply(fd, 18, NULL, 0); // KERN_INVALID_VALUE: the others are only ever sent
+			return;
+		}
+		if (a[1] != 72 && !(e->rights & RIGHT_RECEIVE)) {
+			send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
+			return;
+		}
+		if (n) {
+			np = n->port;
+			// a send-once right handed over is used up
+			if (a[4] == 18 && (n->rights & RIGHT_SEND_ONCE)) {
+				n->rights &= ~RIGHT_SEND_ONCE;
+				if (!n->rights)
+					n->port = 0;
+			}
+		}
+		previous = *slot;
+		*slot = np;
+		if (a[1] == 72)
+			pp->dead_task = ti;
 		if (btrace)
-			fprintf(stderr, "machd: pid %d asks for the dead name of port %d on port %d\n", t->dpid, e->port, n->port);
-		// a port already dead answers at once
-		if (ports[e->port].receiver < 0)
-			send_dead_name(e->port);
-		send_reply(fd, 0, NULL, 0);
+			fprintf(stderr, "machd: pid %d asks for notification %d of port %d on port %d\n", t->dpid, (int)a[1], e->port, np);
+		if (a[1] == 72 && np && pp->receiver < 0)
+			send_dead_name(e->port); // a port already dead answers at once
+		else if (a[1] == 70 && np && pp->nsend <= 0 && (int)a[2] <= pp->mscount)
+			send_dropped(e->port);
+		if (previous)
+			prev = insert(t, previous, MACHD_PORT_SEND_ONCE);
+		send_reply(fd, 0, &prev, 4);
 		return;
 	}
 	case MACHD_PORT_ID: { // name: the broker's number for the port, the same in every task that names it
 		struct entry *e = by_name(t, a[0]);
 		uint32_t id = e ? (uint32_t)e->port : 0;
 		send_reply(fd, e ? 0 : MACHD_KERN_INVALID_NAME, &id, 4);
+		return;
+	}
+	case MACHD_MEMFD_PUT: { // name: the descriptor of this entry's memory follows as a byte carrying it
+		struct entry *e = by_name(t, a[0]);
+		char c, ctl[CMSG_SPACE(sizeof(int))];
+		struct iovec v = { &c, 1 };
+		struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+		int got = -1;
+
+		if (recvmsg(fd, &m, MSG_CMSG_CLOEXEC) == 1)
+			for (struct cmsghdr *c2 = CMSG_FIRSTHDR(&m); c2; c2 = CMSG_NXTHDR(&m, c2))
+				if (c2->cmsg_level == SOL_SOCKET && c2->cmsg_type == SCM_RIGHTS)
+					memcpy(&got, CMSG_DATA(c2), sizeof(int));
+		if (!e || got < 0 || e->port <= 0 || e->port >= MAX_PORTS || has_memfd[e->port]) {
+			if (got >= 0)
+				close(got);
+			send_reply(fd, e ? MACHD_KERN_INVALID_ARGUMENT : MACHD_KERN_INVALID_NAME, NULL, 0);
+			return;
+		}
+		memfds[e->port] = got;
+		has_memfd[e->port] = 1;
+		send_reply(fd, 0, NULL, 0);
+		return;
+	}
+	case MACHD_MEMFD_GET: { // name: the descriptor goes back with the reply, an error when the entry has none
+		struct entry *e = by_name(t, a[0]);
+		struct machd_reply r = { 0, 0 };
+		char ctl[CMSG_SPACE(sizeof(int))];
+		struct iovec v = { &r, sizeof(r) };
+		struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+
+		if (!e || e->port <= 0 || e->port >= MAX_PORTS || !has_memfd[e->port]) {
+			send_reply(fd, e ? MACHD_KERN_INVALID_ARGUMENT : MACHD_KERN_INVALID_NAME, NULL, 0);
+			return;
+		}
+		memset(ctl, 0, sizeof(ctl));
+		struct cmsghdr *c2 = CMSG_FIRSTHDR(&m);
+		c2->cmsg_level = SOL_SOCKET;
+		c2->cmsg_type = SCM_RIGHTS;
+		c2->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(c2), &memfds[e->port], sizeof(int));
+		sendmsg(fd, &m, MSG_NOSIGNAL);
 		return;
 	}
 	case MACHD_TYPE: { // name: the rights held
@@ -908,7 +1187,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 	case MACHD_GET_SPECIAL: { // which: a send right in this task's names
 		uint32_t which = a[0], name = 0;
 		if (which < 8 && t->special[which] && ports[t->special[which]].receiver >= 0)
-			name = insert(t, t->special[which], MACHD_PORT_SEND);
+			name = insert_new(t, t->special[which], MACHD_PORT_SEND);
 		send_reply(fd, 0, &name, 4);
 		return;
 	}
@@ -919,7 +1198,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			send_reply(fd, MACHD_KERN_INVALID_ARGUMENT, NULL, 0);
 			return;
 		}
-		t->special[which] = e ? e->port : 0;
+		slot_set(&t->special[which], e ? e->port : 0);
 		if (ti == root_task && which == 4 && e)
 			root_bootstrap = e->port;
 		send_reply(fd, 0, NULL, 0);
@@ -1007,7 +1286,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			ports[port].receiver = MAX_TASKS; // held by the kernel, never by a task
 			t->task_port = port;
 		}
-		uint32_t name = insert(t, t->task_port, MACHD_PORT_SEND);
+		uint32_t name = insert_new(t, t->task_port, MACHD_PORT_SEND);
 		send_reply(fd, 0, &name, 4);
 		return;
 	}
@@ -1036,7 +1315,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 	case MACHD_FORK_SNAPSHOT: // about to fork: the child gets the special ports as they are now, as a fork copies them
 		for (int w = 0; w < 8; w++)
 			if (!t->child_special[w])
-				t->child_special[w] = t->special[w] ? t->special[w] : -1;
+				slot_set(&t->child_special[w], t->special[w] ? t->special[w] : -1);
 		send_reply(fd, 0, NULL, 0);
 		return;
 	case MACHD_SET_CHILD_SPECIAL: { // which, name: given to the next child this task starts
@@ -1045,7 +1324,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			send_reply(fd, MACHD_KERN_INVALID_ARGUMENT, NULL, 0);
 			return;
 		}
-		t->child_special[a[0]] = e ? e->port : 0;
+		slot_set(&t->child_special[a[0]], e ? e->port : 0);
 		send_reply(fd, 0, NULL, 0);
 		return;
 	}

@@ -14,6 +14,8 @@ enum {
 	MACHD_TYPE, MACHD_GET_SPECIAL, MACHD_SET_SPECIAL, MACHD_SEND, MACHD_RECV, MACHD_ALLOC_SET, MACHD_MOVE_MEMBER,
 	MACHD_PEEK, MACHD_PID_TO_DARWIN, MACHD_PID_TO_LINUX, MACHD_TASK_PORT, MACHD_PID_FOR_TASK, MACHD_SET_CHILD_SPECIAL, MACHD_FORK_SNAPSHOT,
 	MACHD_SET_MEMBERS, MACHD_LIST_PIDS, MACHD_PORT_ID, MACHD_SET_REGISTERED, MACHD_GET_REGISTERED, MACHD_REQUEST_NOTIFY,
+	// a descriptor of the memory behind a memory entry (a dma-buf), put once and fetched by any task naming the entry
+	MACHD_MEMFD_PUT, MACHD_MEMFD_GET,
 };
 
 // the rights a port field carries in flight, as a received descriptor names them

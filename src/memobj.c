@@ -5,11 +5,17 @@
 // removed by the broker when the last name for the port goes, as the memory goes with the last right on Darwin.
 // This is what IOSurface is built on: a surface's pages are an entry and its port is what other processes are given.
 
+#define _GNU_SOURCE
 #include <errno.h>
+#include <linux/udmabuf.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "machc.h"
@@ -56,6 +62,74 @@ int memobj_create(uint64_t size, uint32_t *name)
 	return 0;
 }
 
+// a memfd of the size made a dma-buf by udmabuf: system memory the CPU maps and the GPU imports
+static int make_dmabuf(uint64_t size)
+{
+	struct udmabuf_create create;
+	int memfd, ud, dmabuf;
+
+	if ((memfd = (int)syscall(SYS_memfd_create, "pdlinux-gpu", 3u /* MFD_CLOEXEC | MFD_ALLOW_SEALING */)) < 0)
+		return -1;
+	if (ftruncate(memfd, (off_t)size) != 0 || fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+		close(memfd);
+		return -1;
+	}
+	if ((ud = open("/dev/udmabuf", O_RDWR | O_CLOEXEC)) < 0) {
+		close(memfd);
+		return -1;
+	}
+	memset(&create, 0, sizeof(create));
+	create.memfd = (uint32_t)memfd;
+	create.flags = UDMABUF_FLAGS_CLOEXEC;
+	create.offset = 0;
+	create.size = size;
+	dmabuf = ioctl(ud, UDMABUF_CREATE, &create);
+	close(ud);
+	close(memfd);
+	return dmabuf;
+}
+
+#define KERN_NOT_SUPPORTED 46
+
+int memobj_create_gpu(uint64_t size, uint32_t *name)
+{
+	uint32_t n;
+	int dmabuf, kr;
+
+	if (size == 0 || size > (1ull << 36))
+		return KERN_INVALID_ARGUMENT;
+	size = (size + 4095) & ~4095ull;
+	if ((dmabuf = make_dmabuf(size)) < 0)
+		return KERN_NOT_SUPPORTED;
+	if ((kr = machc_alloc(1, &n)) != 0) {
+		close(dmabuf);
+		return kr;
+	}
+	kr = machc_memfd_put(n, dmabuf);
+	close(dmabuf);
+	if (kr != 0) {
+		machc_destruct(n, 1);
+		return kr;
+	}
+	machc_mod_refs(n, 1, -1);
+	*name = n;
+	return 0;
+}
+
+int memobj_dmabuf(uint32_t name)
+{
+	int fd = -1;
+
+	return machc_memfd_get(name, &fd) == 0 ? fd : -1;
+}
+
+int memobj_open_path(const char *path)
+{
+	if (strncmp(path, "/dev/pdmem/", 11) != 0)
+		return -2;
+	return memobj_dmabuf((uint32_t)strtoul(path + 11, NULL, 16));
+}
+
 int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot)
 {
 	char path[96];
@@ -70,7 +144,8 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 		if (machc_port_id(name, &id) != 0)
 			return KERN_INVALID_ARGUMENT;
 		entry_path(path, sizeof(path), id);
-		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0)
+		// a GPU entry has no file, its pages are the dma-buf the broker keeps
+		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0)
 			return KERN_INVALID_ARGUMENT;
 	}
 	if (!(flags & VM_FLAGS_ANYWHERE))

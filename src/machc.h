@@ -37,7 +37,7 @@ int machc_list_pids(uint32_t *pairs, int max);
 int machc_move_member(uint32_t member, uint32_t set, uint32_t mode);
 int machc_peek(uint32_t name);
 int machc_port_id(uint32_t name, uint32_t *id);
-int machc_request_dead_name(uint32_t name, uint32_t notify);
+int machc_request_notification(uint32_t name, uint32_t id, uint32_t sync, uint32_t notify, uint32_t disp, uint32_t *previous);
 int machc_set_registered(const uint32_t names[3]);
 int machc_get_registered(uint32_t names[3]);
 int machc_type(uint32_t name, uint32_t *rights);
@@ -50,5 +50,9 @@ uint32_t machc_task_port(void);
 int machc_pid_for_task(uint32_t name, int *pid);
 
 int machc_set_child_special(uint32_t which, uint32_t name);
+
+// the descriptor behind a memory entry of the GPU kind: put by its maker once, fetched as a new descriptor by any task naming the entry
+int machc_memfd_put(uint32_t name, int fd);
+int machc_memfd_get(uint32_t name, int *fd);
 
 #endif
