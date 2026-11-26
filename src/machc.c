@@ -313,9 +313,16 @@ int machc_recv(uint32_t name, void *out, uint32_t max, int32_t timeout_ms, uint3
 
 	if (fd < 0)
 		return MACHD_RCV_INVALID_NAME;
-	if (!buf && !(buf = malloc(sizeof(struct machd_wire) + MACHD_MAX_MSG * 2 + 128)))
+	if (!buf && !(buf = malloc(MACHD_MAX_WIRE)))
 		return MACHD_RCV_INVALID_NAME;
-	int r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, sizeof(struct machd_wire) + MACHD_MAX_MSG * 2 + 128, &len);
+	int r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len);
+	// the broker dropped this thread's connection: attach again, a run loop cannot take a receive that fails
+	if (r < 0 && errno != EINTR) {
+		close(conn);
+		conn = -1;
+		if ((fd = connection()) >= 0)
+			r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len);
+	}
 	if (r == MACHD_RCV_TOO_LARGE) {
 		if (large && max >= sizeof(struct header))
 			((struct header *)out)->size = *(uint32_t *)buf;

@@ -240,12 +240,12 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 		return apply_workloop(wl, e);
 	// the kernel makes a workloop when its first event source arrives, and its events start the worker. A direct
 	// receive (MACH_RCV_MSG) comes from a loop libdispatch is still setting up: the worker waits a moment
-	if (wl && e->filter == EVFILT_MACHPORT && (e->flags & EV_ADD)) {
+	if (wl && (e->flags & EV_ADD)) {
 		int made = !workloop(wl, 0);
 		struct workloop *w = workloop(wl, 1);
 		if (!w)
 			return ENOMEM;
-		if (made && (e->fflags & 0x2))
+		if (made && e->filter == EVFILT_MACHPORT && (e->fflags & 0x2))
 			w->hold = now_ns() + 100000000ull;
 	}
 	struct knote *k = find(kq, wl, e);

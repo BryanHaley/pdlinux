@@ -1138,6 +1138,22 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 197: return raw(SYS_mmap, a[0], a[1], a[2], linux_mmap_flags(a[3]), a[4], a[5]);
 	case 294: return -ENOMEM; // shared_region_check_np: no shared cache is mapped
 	case 327: return 0; // issetugid: never set-id here
+	case 331: { // __disable_threadsignal(on): pthread_exit calls it so no handler runs on a thread being torn down
+		if (a[0]) {
+			// everything but what the emulation itself rides on: SIGSYS traps, and the faults the loader reports
+			uint64_t all = ~0ULL;
+			all &= ~((1ULL << (SIGSYS - 1)) | (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1)) | (1ULL << (SIGILL - 1)) |
+			         (1ULL << (SIGFPE - 1)));
+			syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, NULL, 8);
+			// the handler's return restores the mask it was entered with, so the new one goes there too
+			uint64_t cur;
+			if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &cur, 8) == 0)
+				memcpy(&uc->uc_sigmask, &cur, 8);
+		}
+		return 0;
+	}
+	case 332: return 0; // __pthread_markcancel: cancellation is delivered by the library, nothing is marked here
+	case 333: return -EINVAL; // __pthread_canceled: no thread is ever found cancelled by the kernel
 	case 338: case 340: // stat64 and lstat64
 		return stat_into(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), number == 340 ? AT_SYMLINK_NOFOLLOW : 0,
 		                 (struct darwin_stat64 *)a[1]);

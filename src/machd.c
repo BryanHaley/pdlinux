@@ -354,7 +354,7 @@ static void wake_waiters(int port_id)
 			fprintf(stderr, "machd: waiter pid %d name %x (port %d) not for port %d\n", t->dpid, w->name, e ? e->port : -1, port_id);
 		if (!e || !ports[port_id].head || (e->port != port_id && !(ports[e->port].is_set && in_set(port_id, e->port))))
 			continue;
-		static uint8_t buf[MACHD_MAX_MSG];
+		static uint8_t buf[MACHD_MAX_WIRE];
 		int big;
 		uint32_t local = e->port == port_id ? w->name : member_name(t, port_id);
 		uint32_t n = deliver(t, &ports[port_id], local, buf, w->max, w->trailer, &big);
@@ -973,7 +973,7 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			fprintf(stderr, "machd: recv by pid %d on port %d%s: %s\n", t->dpid, e->port, ports[e->port].is_set ? " (set)" : "",
 			        from ? "ready" : "waits");
 		if (from) {
-			static uint8_t buf[MACHD_MAX_MSG];
+			static uint8_t buf[MACHD_MAX_WIRE];
 			int big;
 			uint32_t local = from == e->port ? a[0] : member_name(t, from);
 			uint32_t n = deliver(t, &ports[from], local, buf, a[1], a[3], &big);
@@ -1043,7 +1043,7 @@ int machd_main(const char *given)
 	char path[256];
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	static struct pollfd pfds[MAX_CONNS];
-	static uint8_t payload[MACHD_MAX_MSG + 64];
+	static uint8_t payload[MACHD_MAX_WIRE];
 	int npfds = 0, had_clients = 0;
 	uint64_t last_reap = 0;
 

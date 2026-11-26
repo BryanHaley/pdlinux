@@ -56,6 +56,9 @@ struct machd_wire {
 	uint8_t msg[];
 };
 
+// the most one message can take on the wire: the header, a body and an out-of-line part of the largest size each, a trailer
+#define MACHD_MAX_WIRE (sizeof(struct machd_wire) + MACHD_MAX_MSG * 2 + 128)
+
 void machd_path(char *buf, size_t size);
 int machd_main(const char *path);
 
