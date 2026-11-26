@@ -706,6 +706,103 @@ static long darwin_xattr(long number, long *a, char *buf, size_t size)
 }
 
 
+// host programs: a guest runs what the Darwin root holds. A program that only exists on the host (or is not a Mach-O
+// outside the root) is refused like a missing one, unless PDLINUX_HOST_ALLOW or $state/etc/pdlinux-host-allow lists
+// it: entries are basenames or absolute host paths, "*" allows all
+static int host_listed(const char *list, char sep, const char *path)
+{
+	const char *base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+	size_t bl = strlen(base), pl = strlen(path);
+
+	for (const char *e = list; *e;) {
+		size_t n = strcspn(e, sep == ':' ? ":" : "\n");
+		const char *end = e + n;
+		while (e < end && (*e == ' ' || *e == '\t'))
+			e++;
+		size_t l = (size_t)(end - e);
+		while (l && (e[l - 1] == ' ' || e[l - 1] == '\t' || e[l - 1] == '\r'))
+			l--;
+		if (l && *e != '#' && ((l == 1 && *e == '*') || (e[0] == '/' ? l == pl && !memcmp(e, path, l) : l == bl && !memcmp(e, base, l))))
+			return 1;
+		e = end + (*end ? 1 : 0);
+	}
+	return 0;
+}
+
+static int host_allowed(const char *path)
+{
+	const char *env = getenv("PDLINUX_HOST_ALLOW");
+	char file[1200], text[4096];
+
+	if (env && host_listed(env, ':', path))
+		return 1;
+	snprintf(file, sizeof(file), "%s/etc/pdlinux-host-allow", state());
+	int fd = open(file, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	ssize_t n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	text[n] = 0;
+	return host_listed(text, '\n', path);
+}
+
+static void host_refused(const char *path)
+{
+	static char *seen[32];
+	static int nseen;
+	char line[2300];
+
+	for (int i = 0; i < nseen; i++)
+		if (!strcmp(seen[i], path))
+			return;
+	if (nseen < 32)
+		seen[nseen++] = strdup(path);
+	int n = snprintf(line, sizeof(line), "pdlinux: host program %s refused (not in PDLINUX_HOST_ALLOW)\n", path);
+	raw(SYS_write, 2, (long)line, n, 0, 0, 0);
+}
+
+// whether the program at target (already mapped through the root) may run: 0 or a negative errno
+static int host_exec_check(const char *target, int depth)
+{
+	char head[256] = { 0 };
+	int in_root = 0;
+	size_t rl = pd_root ? strlen(pd_root) : 0;
+
+	if (rl && !strncmp(target, pd_root, rl) && (target[rl] == '/' || !target[rl]))
+		in_root = 1;
+	else if (!strncmp(target, state(), strlen(state())))
+		in_root = 1;
+	int fd = open(target, O_RDONLY | O_CLOEXEC);
+	ssize_t n = 0;
+	if (fd >= 0) {
+		n = read(fd, head, sizeof(head) - 1);
+		close(fd);
+	}
+	uint32_t magic = n >= 4 ? *(uint32_t *)head : 0;
+	if (magic == 0xfeedfacf || magic == 0xfeedface || magic == 0xbebafeca || magic == 0xcafebabe)
+		return 0;
+	if (!in_root) {
+		if (host_allowed(target))
+			return 0;
+		host_refused(target);
+		return -ENOENT;
+	}
+	// a script in the root: its interpreter follows the same rule
+	if (n < 3 || head[0] != '#' || head[1] != '!' || depth > 4)
+		return 0;
+	char *interp = head + 2;
+	while (*interp == ' ' || *interp == '\t')
+		interp++;
+	interp[strcspn(interp, "\n \t")] = 0;
+	if (interp[0] != '/')
+		return 0;
+	char ibuf[2048];
+	return host_exec_check(rooted(interp, ibuf, sizeof(ibuf)), depth + 1);
+}
+
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there
 static long darwin_execve(const char *path, char **argv, char **envp)
 {
@@ -719,6 +816,9 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	const char *target = rooted(path, buf, sizeof(buf));
 	if (access(target, X_OK) != 0)
 		return -errno;
+	int allowed = host_exec_check(target, 0);
+	if (allowed < 0)
+		return allowed;
 	while (argv && argv[argc])
 		argc++;
 	// the task's Mach names survive the exec: the new image rejoins its broker task
@@ -734,7 +834,7 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	for (int k = 1; k < argc; k++)
 		nargv[5 + k] = argv[k];
 	// what the loader itself needs stays in the environment, whatever the program passes on
-	static const char *const keep[] = { "PDLINUX_ROOT", "PDLINUX_ROOTLESS", "XDG_RUNTIME_DIR" };
+	static const char *const keep[] = { "PDLINUX_ROOT", "PDLINUX_ROOTLESS", "PDLINUX_HOST_ALLOW", "XDG_RUNTIME_DIR" };
 	int envc = 0;
 	while (envp && envp[envc])
 		envc++;

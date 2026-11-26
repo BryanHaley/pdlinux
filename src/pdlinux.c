@@ -262,6 +262,9 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 		die("cannot find this loader", "/proc/self/exe");
 	self[sl] = 0;
 	snprintf(rooted_interp, sizeof(rooted_interp), "%s%s", root && interp[0] == '/' ? root : "", interp);
+	// an interpreter missing from the root is the host's, which darwin_execve has already allowed
+	if (root && interp[0] == '/' && access(rooted_interp, F_OK) != 0)
+		snprintf(rooted_interp, sizeof(rooted_interp), "%s", interp);
 	char **nargv = calloc((size_t)argc + 6, sizeof(char *));
 	int i = 0;
 	nargv[i++] = self;

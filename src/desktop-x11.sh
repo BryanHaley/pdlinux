@@ -1,0 +1,99 @@
+#!/bin/bash
+# desktop-x11.sh - launchd as pid 1 on a system tree, with every window an X window on the host's display
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+#
+# desktop-x11.sh start ROOT     boot ROOT, nothing of the PureDarwin desktop shell starts: no Dock, no Finder desktop, no wallpaper
+# desktop-x11.sh stop           end what start began
+# desktop-x11.sh run APP [ARG...]   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator, or an absolute path
+#
+# DISPLAY     the X display the windows go to, with XAUTHORITY when it needs one; the window manager there places them
+# PDLINUX     the loader binary, default ./pdlinux next to this script's build
+# PD_RUN      a private directory for sockets, state and logs, default /tmp/pdlinux-desktop-$UID
+# PD_MENUBAR  1 starts MenuBar, a bar across the top of the screen that serves the apps' menus; without it each window carries its own menu strip
+# PD_X11_COMMAND  the key that acts as Command: super (default), alt or ctrl
+#
+# Everything started here gets PureDarwin's environment, not the host's. Only the display and PD_*/PDLINUX_* variables pass.
+
+set -u
+run=${PD_RUN:-/tmp/pdlinux-desktop-$(id -u)}
+loader=${PDLINUX:-$(dirname "$0")/pdlinux}
+pids=$run/pids
+menubar=System/Library/CoreServices/MenuBar.app/Contents/MacOS/MenuBar
+
+# host tools the launch needs, found before guestenv clears PATH to the guest one
+setsid=$(command -v setsid) || { echo "$(basename "$0"): setsid not found" >&2; exit 1; }
+
+guestenv() { # root, then the extra NAME=value pairs
+	local keep=() v
+	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
+	[ -z "${XAUTHORITY:-}" ] || keep+=("XAUTHORITY=$XAUTHORITY")
+	env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
+		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
+		DISPLAY=${DISPLAY:?set DISPLAY} PD_WINDOWSERVER=x11 ${keep[@]+"${keep[@]}"} "${@:2}"
+}
+
+launch() { # root app, a path under root or an absolute one
+	case $2 in /*) app=$2;; *) app=$1/$2;; esac
+	guestenv "$1" "$setsid" "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
+	echo $! >> $pids
+}
+
+stop() {
+	[ -f $pids ] || return 0
+	while read -r p; do kill -9 -- "-$p" "$p" 2>/dev/null; done < $pids
+	# what launchd started has its own sessions: those that carry this run directory in their environment
+	for e in /proc/[0-9]*/environ; do
+		[ -r "$e" ] || continue
+		if tr '\0' '\n' < "$e" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$run"; then
+			p=${e#/proc/}; kill -9 "${p%/environ}" 2>/dev/null
+		fi
+	done 2>/dev/null
+	# the Mach broker is a daemon of its own with an empty environment: it is named by its socket
+	for c in /proc/[0-9]*/cmdline; do
+		if tr '\0' ' ' < "$c" 2>/dev/null | grep -qx ".*pdlinux --machd $run/pdlinux-machd.sock "; then
+			p=${c#/proc/}; kill -9 "${p%/cmdline}" 2>/dev/null
+		fi
+	done 2>/dev/null
+	rm -f $pids /dev/shm/pdlinux.$(id -u).*
+}
+
+case ${1:-} in
+start)
+	root=${2:?usage: desktop-x11.sh start ROOT}
+	[ -x "$root/sbin/launchd" ] || { echo "desktop-x11.sh: no launchd in $root" >&2; exit 1; }
+	mkdir -p $run && chmod 700 $run
+	stop
+	rm -f /dev/shm/pdlinux.$(id -u).*
+	# the tree's own jobs that make a desktop, argon-session (compositor, Dock, MenuBar, Terminal) and the console login,
+	# are switched off in launchd's overrides database, so the host's window manager is the only shell
+	for db in $run/pdlinux-state/var/db/launchd/org.puredarwin.launchd $run/pdlinux-state/var/db/launchd/com.apple.launchd; do
+	mkdir -p $db
+	{ echo '<?xml version="1.0" encoding="UTF-8"?>'
+	  echo '<plist version="1.0"><dict>'
+	  for label in org.puredarwin.argon org.puredarwin.console-login; do
+		echo "<key>$label</key><dict><key>Disabled</key><true/></dict>"
+	  done
+	  echo '</dict></plist>'; } > $db/overrides.plist
+	done
+	guestenv "$root" PATH=/bin:/usr/bin "$setsid" "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
+	echo $! >> $pids
+	sleep 9
+	if [ "${PD_MENUBAR:-0}" = 1 ]; then
+		launch "$root" "$menubar"
+		sleep 3
+	fi
+	echo "desktop-x11.sh: up, logs in $run, DISPLAY=$DISPLAY"
+	;;
+run)
+	root=${PD_ROOT:?set PD_ROOT to the tree given to start}
+	shift
+	launch "$root" "$@"
+	;;
+stop)
+	stop
+	;;
+*)
+	sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

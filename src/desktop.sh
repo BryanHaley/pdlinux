@@ -10,23 +10,41 @@
 # PD_RUN      a private directory for sockets, state and logs, default /tmp/pdlinux-desktop-$UID
 # PD_SWAY     a sway binary to start as the compositor; leave unset to use the WAYLAND_DISPLAY already running
 # PD_BACKEND  the compositor's backend: headless (default) or x11, a window on the X display in DISPLAY
-# PD_SIZE     the headless output size, default 1280x800
+# PD_SIZE     the compositor output size, default 1280x800 headless and the window manager's choice for x11
+#
+# Everything started here gets PureDarwin's environment, not the host's: the host's SHELL or PATH would
+# find the host's programs, which the loader runs as they are. Only the display and PD_*/PDLINUX_* variables pass.
 
 set -u
 run=${PD_RUN:-/tmp/pdlinux-desktop-$(id -u)}
 loader=${PDLINUX:-$(dirname "$0")/pdlinux}
-size=${PD_SIZE:-1280x800}
+size=${PD_SIZE:-}
 backend=${PD_BACKEND:-headless}
+[ -n "$size" ] || [ "$backend" = x11 ] || size=1280x800
 pids=$run/pids
 
 apps="System/Library/CoreServices/MenuBar.app/Contents/MacOS/MenuBar
 System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
 System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
 
+# the guest's environment: PureDarwin's shell and search path (as its /etc/profile has it), root's home, the display of this run
+# host tools the launch needs, found before guestenv clears PATH to the guest one
+setsid=$(command -v setsid) || { echo "$(basename "$0"): setsid not found" >&2; exit 1; }
+
+guestenv() { # root, then the extra NAME=value pairs
+	local keep=() v
+	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
+	# a host X display only where there is no Wayland one
+	[ -n "${WAYLAND_DISPLAY:-}" ] || { [ -z "${DISPLAY:-}" ] || keep+=("DISPLAY=$DISPLAY"); [ -z "${XAUTHORITY:-}" ] || keep+=("XAUTHORITY=$XAUTHORITY"); }
+	env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
+		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
+		"${keep[@]}" "${@:2}"
+}
+
 launch() { # root app, a path under root or an absolute one
 	case $2 in /*) app=$2;; *) app=$1/$2;; esac
-	PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run WAYLAND_DISPLAY=$(cat $run/display) \
-		setsid "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
+	guestenv "$1" WAYLAND_DISPLAY=$(cat $run/display) \
+		"$setsid" "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
 	echo $! >> $pids
 }
 
@@ -58,7 +76,8 @@ start)
 	rm -f /dev/shm/pdlinux.$(id -u).*
 	if [ -n "${PD_SWAY:-}" ]; then
 		rm -f $run/wayland-[0-9]*
-		printf 'output * resolution %s\ndefault_border none\nfor_window [shell="xdg_shell"] floating enable\n' "$size" > $run/sway.conf
+		{ [ -z "$size" ] || printf 'output * resolution %s\n' "$size"
+		  printf 'default_border none\nfor_window [shell="xdg_shell"] floating enable\n'; } > $run/sway.conf
 		XDG_RUNTIME_DIR=$run WLR_BACKENDS=$backend WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
 			setsid "$PD_SWAY" -c $run/sway.conf > $run/sway.log 2>&1 &
 		echo $! >> $pids
@@ -71,8 +90,19 @@ start)
 		export WAYLAND_DISPLAY=$(basename "$WAYLAND_DISPLAY")
 	fi
 	echo "${WAYLAND_DISPLAY:-wayland-0}" > $run/display
-	PDLINUX_ROOTLESS=1 PATH=/bin:/usr/bin PDLINUX_ROOT=$root XDG_RUNTIME_DIR=$run \
-		setsid "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
+	# the tree's own desktop jobs, argon-session (Dock, MenuBar) and the console login, are switched off in launchd's
+	# overrides database: this script starts the shell, a second Dock or MenuBar would fight it for the same surfaces
+	for db in $run/pdlinux-state/var/db/launchd/org.puredarwin.launchd $run/pdlinux-state/var/db/launchd/com.apple.launchd; do
+		mkdir -p $db
+		{ echo '<?xml version="1.0" encoding="UTF-8"?>'
+		  echo '<plist version="1.0"><dict>'
+		  for label in org.puredarwin.argon org.puredarwin.console-login; do
+			echo "<key>$label</key><dict><key>Disabled</key><true/></dict>"
+		  done
+		  echo '</dict></plist>'; } > $db/overrides.plist
+	done
+	guestenv "$root" WAYLAND_DISPLAY=$WAYLAND_DISPLAY PATH=/bin:/usr/bin \
+		"$setsid" "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
 	echo $! >> $pids
 	sleep 9
 	for a in $apps; do
