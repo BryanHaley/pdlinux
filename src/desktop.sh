@@ -36,7 +36,8 @@ guestenv() { # root, then the extra NAME=value pairs
 	local keep=() v
 	while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(PD_|PDLINUX)' | grep -vE '^(PDLINUX_ROOT|PDLINUX_ROOTLESS)=')
 	# the host's own session for the one thing that must reach it, opening web links in its browser
-	for v in PATH DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE BROWSER LANG; do
+	keep+=("PDLINUX_SESSION_SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")")
+	for v in PATH DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_DATA_HOME XDG_CONFIG_HOME XDG_CURRENT_DESKTOP XDG_SESSION_TYPE BROWSER LANG; do
 		[ -z "${!v:-}" ] || keep+=("PDLINUX_HOSTENV_$v=${!v}")
 	done
 	# a host X display only where there is no Wayland one
@@ -53,7 +54,35 @@ launch() { # root app, a path under root or an absolute one
 	echo $! >> $pids
 }
 
+# custom URL schemes an app declares are sent back into this session: pdlinux registers a per-user host handler for each
+# when the app starts, stop undoes it
+scheme_home() { getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6; }
+
+restore_schemes() {
+	local f s prev home data ours
+	[ -d "$run/schemes" ] || return 0
+	home=$(scheme_home); data=${XDG_DATA_HOME:-$home/.local/share}
+	for f in "$run"/schemes/*; do
+		[ -e "$f" ] || continue
+		case $f in *.prev) continue;; esac
+		s=$(basename "$f")
+		prev=$(cat "$f.prev" 2>/dev/null)
+		ours=
+		[ "$(xdg-mime query default "x-scheme-handler/$s" 2>/dev/null)" != "pdlinux-url-$s.desktop" ] || ours=1
+		rm -f "$data/applications/pdlinux-url-$s.desktop"
+		if [ -n "$ours" ]; then
+			if [ -n "$prev" ]; then
+				xdg-mime default "$prev" "x-scheme-handler/$s" 2>/dev/null
+			else
+				sed -i "/^x-scheme-handler\/$s=pdlinux-url-$s.desktop\$/d" "${XDG_CONFIG_HOME:-$home/.config}/mimeapps.list" 2>/dev/null
+			fi
+		fi
+	done
+	rm -rf "$run/schemes"
+}
+
 stop() {
+	restore_schemes
 	[ -f $pids ] || return 0
 	while read -r p; do kill -9 -- "-$p" "$p" 2>/dev/null; done < $pids
 	# what launchd started has its own sessions: those that carry this run directory in their environment
@@ -130,6 +159,14 @@ shell)
 	shift
 	# the host's cwd is on the Linux volume for the guest, and the terminal stays free of diagnostics and app output
 	guestenv "$root" PWD="/Volumes/Linux$PWD" PDLINUX_LOG="${PDLINUX_LOG:-$run/pdlinux.log}" PD_APP_LOG_DIR="${PD_APP_LOG_DIR:-$run}" WAYLAND_DISPLAY=$(cat $run/display) PATH=/bin:/sbin:/usr/bin:/usr/sbin "$loader" "$root/bin/zsh" -l "$@"
+	;;
+open-url)
+	# a link the host handed to the handler registered above: the app that declared its scheme gets it as an argument
+	root=${PD_ROOT:?set PD_ROOT to the tree given to start}
+	url=${2:?usage: open-url URL}
+	app=$(cat "$run/schemes/$(printf '%s' "${url%%:*}" | tr 'A-Z' 'a-z')" 2>/dev/null) || exit 1
+	launch "$root" "$app" "$url"
+	wait
 	;;
 stop)
 	stop

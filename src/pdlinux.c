@@ -191,8 +191,13 @@ static void map_image(const char *path, struct image *img, int slid)
 static uint64_t *build_stack(int argc, char **argv, char **envp, const char *exec_path, uint64_t main_header)
 {
 	size_t envc = 0, stack_size = 8 << 20;
-	uint8_t *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
+	// where libpthread takes the main thread's stack to be, so stack walkers find their frames inside its bounds
+	uint8_t *stack = mmap((void *)0x7ff7bf700000ull, stack_size, PROT_READ | PROT_WRITE,
+	                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_FIXED_NOREPLACE, -1, 0);
 	static char apple_path[4096];
+
+	if (stack == MAP_FAILED)
+		stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
 
 	if (stack == MAP_FAILED)
 		die("cannot allocate the stack", NULL);
@@ -355,6 +360,7 @@ int main(int argc, char **argv, char **envp)
 
 	uint64_t *sp = build_stack(argc - 1, argv + 1, envp, path, main_header);
 	darwin_syscalls_start();
+	pdlinux_register_schemes(path);
 	if (img.has_main) {
 		char **pargv = (char **)(sp + 1), **penvp = pargv + (argc - 1) + 1, **papple = penvp;
 

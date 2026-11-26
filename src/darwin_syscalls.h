@@ -6,6 +6,7 @@
 
 // installs the trap handler and turns dispatch on, with the loader's own calls still let through
 void darwin_syscalls_start(void);
+void pdlinux_register_schemes(const char *exe);
 
 // from now on the program's syscall instructions trap into the emulation
 void darwin_syscalls_block(void);

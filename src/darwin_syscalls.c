@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/wait.h>
 #include <pwd.h>
 #include <stdatomic.h>
 #include <poll.h>
@@ -1150,6 +1151,300 @@ static long host_open_url(char **argv)
 		}
 	}
 	return -ENOENT;
+}
+
+// URL schemes an app declares: the host should hand them back to this session, so a launched app's Info.plist is read
+// for CFBundleURLTypes (XML or binary) and each scheme gets a per-user host handler that desktop.sh open-url answers,
+// undone by the launcher's stop. The state is $XDG_RUNTIME_DIR/schemes/<scheme> holding the executable, .prev the old default
+static int plist_xml_schemes(const char *buf, size_t n, char out[][64], int max)
+{
+	const char *p = memmem(buf, n, "CFBundleURLSchemes", 18), *end;
+	int k = 0;
+
+	while (p && k < max) {
+		const char *s = memmem(p, n - (size_t)(p - buf), "<string>", 8);
+		const char *a = memmem(p, n - (size_t)(p - buf), "</array>", 8);
+		if (!s || (a && a < s))
+			break;
+		s += 8;
+		end = memmem(s, n - (size_t)(s - buf), "</string>", 9);
+		if (!end)
+			break;
+		if (end - s < 64) {
+			memcpy(out[k], s, (size_t)(end - s));
+			out[k++][end - s] = 0;
+		}
+		p = end;
+	}
+	return k;
+}
+
+struct bplist {
+	const uint8_t *b;
+	size_t n, offsize, refsize, count, table;
+};
+
+static uint64_t bp_be(const uint8_t *p, size_t len)
+{
+	uint64_t v = 0;
+
+	while (len--)
+		v = v << 8 | *p++;
+	return v;
+}
+
+static const uint8_t *bp_obj(const struct bplist *b, uint64_t ref)
+{
+	if (ref >= b->count)
+		return NULL;
+	uint64_t off = bp_be(b->b + b->table + ref * b->offsize, b->offsize);
+	return off < b->n ? b->b + off : NULL;
+}
+
+// the element count that follows a marker, and where the elements start
+static int bp_len(const struct bplist *b, const uint8_t *o, size_t *count, const uint8_t **data)
+{
+	size_t c = o[0] & 0xf;
+
+	*data = o + 1;
+	if (c == 0xf) {
+		size_t w = (size_t)1 << (o[1] & 0xf);
+		if (o + 2 + w > b->b + b->n)
+			return 0;
+		c = (size_t)bp_be(o + 2, w);
+		*data = o + 2 + w;
+	}
+	*count = c;
+	return *data <= b->b + b->n;
+}
+
+static int bp_string(const struct bplist *b, uint64_t ref, char *out, size_t size)
+{
+	const uint8_t *o = bp_obj(b, ref), *d;
+	size_t c;
+
+	if (!o || (o[0] & 0xf0) != 0x50 || !bp_len(b, o, &c, &d) || c >= size || d + c > b->b + b->n)
+		return 0;
+	memcpy(out, d, c);
+	out[c] = 0;
+	return 1;
+}
+
+// the value of key in a dictionary object, as a reference
+static int bp_dict_get(const struct bplist *b, const uint8_t *o, const char *key, uint64_t *val)
+{
+	const uint8_t *d;
+	size_t c;
+	char name[128];
+
+	if (!o || (o[0] & 0xf0) != 0xd0 || !bp_len(b, o, &c, &d) || d + 2 * c * b->refsize > b->b + b->n)
+		return 0;
+	for (size_t i = 0; i < c; i++)
+		if (bp_string(b, bp_be(d + i * b->refsize, b->refsize), name, sizeof(name)) && !strcmp(name, key)) {
+			*val = bp_be(d + (c + i) * b->refsize, b->refsize);
+			return 1;
+		}
+	return 0;
+}
+
+static int plist_binary_schemes(const uint8_t *buf, size_t n, char out[][64], int max)
+{
+	struct bplist b = { buf, n, 0, 0, 0, 0 };
+	uint64_t top, types, ref;
+	const uint8_t *t, *d, *e;
+	size_t tc, k = 0;
+
+	if (n < 40 || memcmp(buf, "bplist00", 8))
+		return 0;
+	b.offsize = buf[n - 26], b.refsize = buf[n - 25];
+	b.count = (size_t)bp_be(buf + n - 24, 8);
+	top = bp_be(buf + n - 16, 8);
+	b.table = (size_t)bp_be(buf + n - 8, 8);
+	if (!b.offsize || !b.refsize || b.offsize > 8 || b.refsize > 8 || b.table + b.count * b.offsize > n - 32)
+		return 0;
+	if (!bp_dict_get(&b, bp_obj(&b, top), "CFBundleURLTypes", &types))
+		return 0;
+	t = bp_obj(&b, types);
+	if (!t || (t[0] & 0xf0) != 0xa0 || !bp_len(&b, t, &tc, &d) || d + tc * b.refsize > buf + n)
+		return 0;
+	for (size_t i = 0; i < tc; i++) {
+		const uint8_t *dict = bp_obj(&b, bp_be(d + i * b.refsize, b.refsize));
+		size_t sc;
+		if (!bp_dict_get(&b, dict, "CFBundleURLSchemes", &ref))
+			continue;
+		e = bp_obj(&b, ref);
+		const uint8_t *sd;
+		if (!e || (e[0] & 0xf0) != 0xa0 || !bp_len(&b, e, &sc, &sd) || sd + sc * b.refsize > buf + n)
+			continue;
+		for (size_t j = 0; j < sc && k < (size_t)max; j++)
+			if (bp_string(&b, bp_be(sd + j * b.refsize, b.refsize), out[k], 64))
+				k++;
+	}
+	return (int)k;
+}
+
+// run a host program with the host environment, its first output line in line
+static int host_run(const char *prog, char *const argv[], char *const env[], char *line, size_t size)
+{
+	int fd[2], status = 0;
+	ssize_t n = 0;
+
+	if (line)
+		line[0] = 0;
+	if (pipe(fd) != 0)
+		return -1;
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		dup2(fd[1], 1);
+		int nul = open("/dev/null", O_RDWR);
+		dup2(nul, 0);
+		dup2(nul, 2);
+		execve(prog, argv, env);
+		_exit(127);
+	}
+	close(fd[1]);
+	if (line && size > 1)
+		n = read(fd[0], line, size - 1);
+	close(fd[0]);
+	waitpid(pid, &status, 0);
+	if (line) {
+		line[n > 0 ? n : 0] = 0;
+		line[strcspn(line, "\n")] = 0;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void pdlinux_register_schemes(const char *given)
+{
+	char exe_real[4096];
+	const char *exe = realpath(given, exe_real) ? exe_real : given;
+	static const char *const hostnames[] = { "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+	                                         "XDG_RUNTIME_DIR", "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+	                                         "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "BROWSER", "LANG" };
+	const char *run = getenv("XDG_RUNTIME_DIR"), *script = getenv("PDLINUX_SESSION_SCRIPT"), *root = getenv("PDLINUX_ROOT");
+	char plist[4096], schemes[16][64], path[4096];
+	char *env[20], vars[18][1024];
+	int ne = 0, ns = 0;
+	const char *cut = exe ? strstr(exe, ".app/Contents/MacOS/") : NULL;
+
+	if (!cut || !run || !script || !root || getenv("PD_NO_SCHEME_ROUTING"))
+		return;
+	snprintf(plist, sizeof(plist), "%.*s.app/Contents/Info.plist", (int)(cut - exe), exe);
+	int fd = open(plist, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	static uint8_t buf[1 << 20];
+	ssize_t n = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (n <= 0)
+		return;
+	ns = plist_binary_schemes(buf, (size_t)n, schemes, 16);
+	if (!ns)
+		ns = plist_xml_schemes((const char *)buf, (size_t)n, schemes, 16);
+	for (int i = 0; i < ns; i++) {
+		char *c = schemes[i];
+		for (; *c; c++)
+			if (*c >= 'A' && *c <= 'Z')
+				*c += 32;
+	}
+	// the host's own session, as for opening links
+	char hostpath[2048] = "";
+	for (size_t i = 0; i < sizeof(hostnames) / sizeof(hostnames[0]); i++) {
+		char key[64];
+		snprintf(key, sizeof(key), "PDLINUX_HOSTENV_%s", hostnames[i]);
+		const char *v = getenv(key);
+		if (!v || ne >= 16)
+			continue;
+		snprintf(vars[ne], sizeof(vars[ne]), "%s=%s", hostnames[i], v);
+		if (!strcmp(hostnames[i], "PATH"))
+			snprintf(hostpath, sizeof(hostpath), "%s", v);
+		env[ne] = vars[ne];
+		ne++;
+	}
+	struct passwd *pw = getpwuid(getuid());
+	const char *home = pw && pw->pw_dir ? pw->pw_dir : NULL;
+	if (!home)
+		return;
+	snprintf(vars[ne], sizeof(vars[ne]), "HOME=%s", home);
+	env[ne] = vars[ne];
+	env[++ne] = NULL;
+	strncat(hostpath, ":/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin", sizeof(hostpath) - strlen(hostpath) - 1);
+	char xdgmime[2300] = "";
+	for (char *dir = hostpath, *next; dir && !xdgmime[0]; dir = next) {
+		next = strchr(dir, ':');
+		if (next)
+			*next++ = 0;
+		if (!*dir)
+			continue;
+		snprintf(path, sizeof(path), "%s/xdg-mime", dir);
+		if (access(path, X_OK) == 0)
+			snprintf(xdgmime, sizeof(xdgmime), "%s", path);
+	}
+	if (!xdgmime[0])
+		return;
+	const char *dh = getenv("PDLINUX_HOSTENV_XDG_DATA_HOME");
+	char data[2048], dir[2300], file[2300], prevfile[2300], desk[160], cur[512], mime[160];
+	if (dh && *dh)
+		snprintf(data, sizeof(data), "%s", dh);
+	else
+		snprintf(data, sizeof(data), "%s/.local/share", home);
+	snprintf(dir, sizeof(dir), "%s/schemes", run);
+	mkdir(dir, 0700);
+	for (int i = 0; i < ns; i++) {
+		const char *s = schemes[i];
+		int ok = s[0] != 0 && strcmp(s, "http") && strcmp(s, "https") && strcmp(s, "file") && strcmp(s, "ftp") &&
+		         strcmp(s, "mailto");
+		for (const char *c = s; ok && *c; c++)
+			ok = (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '+' || *c == '.' || *c == '-';
+		if (!ok)
+			continue;
+		snprintf(file, sizeof(file), "%s/schemes/%s", run, s);
+		snprintf(prevfile, sizeof(prevfile), "%s.prev", file);
+		// an app that is already registered with this executable is left alone
+		int rf = open(file, O_RDONLY | O_CLOEXEC);
+		if (rf >= 0) {
+			char old[4096] = "";
+			ssize_t m = read(rf, old, sizeof(old) - 1);
+			close(rf);
+			old[m > 0 ? m : 0] = 0;
+			old[strcspn(old, "\n")] = 0;
+			if (!strcmp(old, exe))
+				continue;
+		}
+		snprintf(desk, sizeof(desk), "pdlinux-url-%s.desktop", s);
+		snprintf(mime, sizeof(mime), "x-scheme-handler/%s", s);
+		char *qa[] = { "xdg-mime", "query", "default", mime, NULL };
+		host_run(xdgmime, qa, env, cur, sizeof(cur));
+		FILE *f;
+		if (strcmp(cur, desk) && (f = fopen(prevfile, "w"))) {
+			fprintf(f, "%s\n", cur);
+			fclose(f);
+		}
+		if ((f = fopen(file, "w"))) {
+			fprintf(f, "%s\n", exe);
+			fclose(f);
+		}
+		snprintf(path, sizeof(path), "%s/applications", data);
+		mkdir(data, 0755);
+		mkdir(path, 0755);
+		snprintf(path, sizeof(path), "%s/applications/%s", data, desk);
+		if ((f = fopen(path, "w"))) {
+			const char *d = getenv("PDLINUX_HOSTENV_DISPLAY"), *w = getenv("PDLINUX_HOSTENV_WAYLAND_DISPLAY"),
+			           *x = getenv("PDLINUX_HOSTENV_XAUTHORITY");
+			char self[2048];
+			ssize_t sl = readlink("/proc/self/exe", self, sizeof(self) - 1);
+			self[sl > 0 ? sl : 0] = 0;
+			fprintf(f, "[Desktop Entry]\nType=Application\nName=PureDarwin %s links\nNoDisplay=true\n", s);
+			fprintf(f, "Exec=env PD_RUN=\"%s\" PD_ROOT=\"%s\" PDLINUX=\"%s\" DISPLAY=\"%s\" XAUTHORITY=\"%s\" "
+			           "WAYLAND_DISPLAY=\"%s\" bash \"%s\" open-url %%u\nMimeType=%s;\n",
+			        run, root, self, d ? d : "", x ? x : "", w ? w : "", script, mime);
+			fclose(f);
+		}
+		char *da[] = { "xdg-mime", "default", desk, mime, NULL };
+		host_run(xdgmime, da, env, NULL, 0);
+	}
 }
 
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there

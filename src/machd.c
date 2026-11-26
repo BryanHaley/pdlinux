@@ -508,6 +508,9 @@ static void send_dead_name(int dead)
 	if (dest <= 0 || !ports[dest].used || ports[dest].receiver < 0)
 		return;
 	struct entry *e = by_port(&tasks[ports[dest].receiver], dead);
+	if (btrace)
+		fprintf(stderr, "machd: dead name of port %d to port %d (pid %d), name %x\n", dead, dest,
+		        tasks[ports[dest].receiver].dpid, e ? e->name : 0);
 	struct {
 		struct machd_wire w;
 		struct header h;
@@ -880,6 +883,8 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			return;
 		}
 		ports[e->port].notify_dead = n->port;
+		if (btrace)
+			fprintf(stderr, "machd: pid %d asks for the dead name of port %d on port %d\n", t->dpid, e->port, n->port);
 		// a port already dead answers at once
 		if (ports[e->port].receiver < 0)
 			send_dead_name(e->port);

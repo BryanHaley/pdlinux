@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
 #define _GNU_SOURCE
+#include <ucontext.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -101,14 +102,45 @@ struct darwin_siginfo {
 
 typedef void (*darwin_handler)(int, struct darwin_siginfo *, void *);
 
+// Darwin's x86_64 ucontext as a handler sees it: the mcontext is an exception state of 16 bytes, the 21 thread
+// registers and a 524-byte float state whose bytes 8 to 520 are the FXSAVE image
+struct darwin_ucontext {
+	int32_t onstack;
+	uint32_t sigmask;
+	uint64_t stack_sp, stack_size;
+	int32_t stack_flags, pad;
+	uint64_t link, mcsize, mcontext;
+};
+
+struct darwin_mcontext {
+	uint16_t trapno, cpu;
+	uint32_t err;
+	uint64_t faultvaddr;
+	uint64_t ss[21]; // rax rbx rcx rdx rdi rsi rbp rsp r8-r15 rip rflags cs fs gs
+	uint8_t fs[524];
+} __attribute__((packed));
+
+static const int reg_of[18] = { REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RDI, REG_RSI, REG_RBP, REG_RSP, REG_R8, REG_R9,
+                                REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15, REG_RIP, REG_EFL };
+
+// the handler runs with %rbp on a two-word record of the interrupted frame, so a frame-pointer walk goes on from the
+// handler into the code that was interrupted, as it does through Darwin's _sigtramp
+void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake);
+__asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,@function\npdlinux_call_handler:\n"
+        "	push %rbp\n	mov %rdi, %rax\n	mov %rsi, %rdi\n	mov %rdx, %rsi\n	mov %rcx, %rdx\n	mov %r8, %rbp\n"
+        "	call *%rax\n	pop %rbp\n	ret\n.size pdlinux_call_handler,.-pdlinux_call_handler\n");
+
 // every caught signal comes here first, then runs the program's handler with its system calls trapping again
 static void deliver(int lsig, siginfo_t *si, void *ctx)
 {
 	char saved = dispatch_selector;
 	struct darwin_siginfo info;
-	char uc[1024];
+	struct darwin_ucontext duc;
+	struct darwin_mcontext dmc;
+	void *fake[2];
+	ucontext_t *lc = ctx;
+	greg_t *g = lc->uc_mcontext.gregs;
 
-	(void)ctx;
 	dispatch_selector = SELECTOR_ALLOW;
 	init_tables();
 	int dsig = to_darwin[lsig];
@@ -119,7 +151,6 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 		return;
 	}
 	memset(&info, 0, sizeof(info));
-	memset(uc, 0, sizeof(uc));
 	info.signo = dsig;
 	info.err = si->si_errno;
 	info.code = si->si_code;
@@ -127,9 +158,38 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	info.uid = si->si_uid;
 	info.status = si->si_status;
 	info.addr = (uint64_t)si->si_addr;
-	darwin_handler h = (darwin_handler)actions[dsig].handler;
+
+	memset(&dmc, 0, sizeof(dmc));
+	dmc.trapno = (uint16_t)g[REG_TRAPNO];
+	dmc.err = (uint32_t)g[REG_ERR];
+	dmc.faultvaddr = (uint64_t)si->si_addr;
+	for (int i = 0; i < 18; i++)
+		dmc.ss[i] = (uint64_t)g[reg_of[i]];
+	dmc.ss[18] = (uint64_t)g[REG_CSGSFS] & 0xffff;
+	if (lc->uc_mcontext.fpregs)
+		memcpy(dmc.fs + 8, lc->uc_mcontext.fpregs, 512);
+	memset(&duc, 0, sizeof(duc));
+	duc.sigmask = mask_to_darwin(*(uint64_t *)&lc->uc_sigmask);
+	uint32_t sigmask_in = duc.sigmask;
+	duc.stack_sp = (uint64_t)lc->uc_stack.ss_sp;
+	duc.stack_size = lc->uc_stack.ss_size;
+	duc.stack_flags = (lc->uc_stack.ss_flags & SS_ONSTACK) ? 1 : (lc->uc_stack.ss_flags & SS_DISABLE) ? 4 : 0;
+	duc.mcsize = sizeof(dmc);
+	duc.mcontext = (uint64_t)&dmc;
+	fake[0] = (void *)g[REG_RBP];
+	fake[1] = (void *)g[REG_RIP];
 	dispatch_selector = SELECTOR_BLOCK;
-	h(dsig, &info, uc);
+	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake);
+	dispatch_selector = SELECTOR_ALLOW;
+
+	// what the handler changed goes back into the frame the kernel resumes from: registers, floats, the mask
+	for (int i = 0; i < 18; i++)
+		g[reg_of[i]] = (greg_t)dmc.ss[i];
+	if (lc->uc_mcontext.fpregs)
+		memcpy(lc->uc_mcontext.fpregs, dmc.fs + 8, 512);
+	uint64_t *km = (uint64_t *)&lc->uc_sigmask;
+	if (duc.sigmask != sigmask_in)
+		*km = (*km & (1ull << (SIGSYS - 1))) | mask_to_linux(duc.sigmask);
 	dispatch_selector = saved;
 }
 
