@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/syscall.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -71,6 +72,167 @@ static uint32_t objtype(mode_t m)
 	return 0;
 }
 
+// the directory and file attributes this answers
+#define DIR_KNOWN 0x3f
+#define FILE_KNOWN 0x3fef
+#define CMN_ERROR 0x20000000
+#define CMN_USERACCESS 0x200000
+
+// the entries in a directory, not counting . and ..
+static uint32_t entry_count(int dirfd, const char *name)
+{
+	uint32_t n = 0;
+	int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	char b[4096];
+	long r;
+	while ((r = syscall(SYS_getdents64, fd, b, sizeof(b))) > 0)
+		for (long o = 0; o < r;) {
+			struct linux_dirent64 { uint64_t ino; int64_t off; uint16_t reclen; uint8_t type; char name[]; } *d = (void *)(b + o);
+			if (strcmp(d->name, ".") && strcmp(d->name, ".."))
+				n++;
+			o += d->reclen;
+		}
+	close(fd);
+	return n;
+}
+
+static uint32_t *put_val(uint32_t *w, uint64_t v, int size)
+{
+	memcpy(w, &v, size);
+	return w + size / 4;
+}
+
+// one object's attributes in the order of the caller's lists, the length word first and the name's text last,
+// bulk entries are padded to 8 bytes and may leave out what the file does not have, 0 when out is too small
+static size_t pack(const struct attrlist *al, const struct stat *st, const char *name, int at_fd, const char *at_name,
+                   uint32_t error, unsigned long options, int bulk, uint8_t *out, size_t cap)
+{
+	uint32_t c = al->common;
+	int isdir = S_ISDIR(st->st_mode), inval = options & FSOPT_PACK_INVAL_ATTRS;
+	uint32_t dir = isdir ? al->dir & DIR_KNOWN : 0, file = !isdir ? al->file & FILE_KNOWN : 0;
+	uint32_t known = CMN_KNOWN | CMN_ERROR | CMN_USERACCESS;
+	uint32_t ret = c & known;
+	if (error == 0 && !inval)
+		ret &= ~CMN_ERROR;
+	if (error)
+		ret = (c & (CMN_NAME | CMN_ERROR)) | CMN_RETURNED_ATTRS, dir = file = 0;
+	uint32_t *w = (uint32_t *)out;
+	uint32_t *length = w++;
+
+	memset(out, 0, cap < 512 ? cap : 512);
+	if (c & CMN_RETURNED_ATTRS) {
+		*w++ = ret;
+		*w++ = 0, *w++ = dir, *w++ = file, *w++ = 0;
+	}
+	if (ret & CMN_ERROR)
+		*w++ = error;
+	uint32_t *name_ref = NULL;
+	if (ret & CMN_NAME) {
+		name_ref = w;
+		w += 2;
+	}
+	if (error)
+		goto name;
+	if (ret & CMN_DEVID)
+		*w++ = (uint32_t)st->st_dev;
+	if (ret & CMN_FSID) {
+		*w++ = (uint32_t)st->st_dev;
+		*w++ = 0;
+	}
+	if (ret & CMN_OBJTYPE)
+		*w++ = objtype(st->st_mode);
+	if (ret & CMN_OBJTAG)
+		*w++ = VT_NON_HFS;
+	if (ret & CMN_OBJID)
+		w = put_val(put_val(w, st->st_ino, 4), 0, 4);
+	if (ret & CMN_OBJPERMANENTID)
+		w = put_val(put_val(w, st->st_ino, 4), 0, 4);
+	if (ret & CMN_PAROBJID)
+		w = put_val(put_val(w, 0, 4), 0, 4);
+	struct timespec times[4] = { st->st_ctim, st->st_mtim, st->st_ctim, st->st_atim }; // no birth time here: the change time
+	uint32_t tbits[4] = { CMN_CRTIME, CMN_MODTIME, CMN_CHGTIME, CMN_ACCTIME };
+	for (int i = 0; i < 4; i++)
+		if (ret & tbits[i]) {
+			memcpy(w, &(int64_t[2]){ times[i].tv_sec, times[i].tv_nsec }, 16);
+			w += 4;
+		}
+	if (ret & CMN_OWNERID)
+		*w++ = st->st_uid;
+	if (ret & CMN_GRPID)
+		*w++ = st->st_gid;
+	if (ret & CMN_ACCESSMASK)
+		*w++ = st->st_mode;
+	if (ret & CMN_FLAGS)
+		*w++ = 0;
+	if (ret & CMN_USERACCESS) {
+		uint32_t a = 0;
+		if (at_name && faccessat(at_fd, at_name, R_OK, AT_EACCESS) == 0)
+			a |= 4;
+		if (at_name && faccessat(at_fd, at_name, W_OK, AT_EACCESS) == 0)
+			a |= 2;
+		if (at_name && faccessat(at_fd, at_name, X_OK, AT_EACCESS) == 0)
+			a |= 1;
+		*w++ = a;
+	}
+	if (ret & CMN_FILEID)
+		w = put_val(w, st->st_ino, 8);
+	if (ret & CMN_PARENTID)
+		w = put_val(w, 0, 8);
+	// directory attributes: link count, entry count, mount status, allocated size, block size, data length
+	if (dir & 0x1)
+		*w++ = (uint32_t)st->st_nlink;
+	if (dir & 0x2)
+		*w++ = isdir && at_name ? entry_count(at_fd, at_name) : 0;
+	if (dir & 0x4)
+		*w++ = 0;
+	if (dir & 0x8)
+		w = put_val(w, isdir ? (uint64_t)st->st_blocks * 512 : 0, 8);
+	if (dir & 0x10)
+		*w++ = (uint32_t)st->st_blksize;
+	if (dir & 0x20)
+		w = put_val(w, isdir ? (uint64_t)st->st_size : 0, 8);
+	// file attributes: link count, sizes, block size, device type, fork count, the data fork, no resource fork
+	if (file & 0x1)
+		*w++ = (uint32_t)st->st_nlink;
+	if (file & 0x2)
+		w = put_val(w, st->st_size, 8);
+	if (file & 0x4)
+		w = put_val(w, (uint64_t)st->st_blocks * 512, 8);
+	if (file & 0x8)
+		*w++ = (uint32_t)st->st_blksize;
+	if (file & 0x20)
+		*w++ = (uint32_t)st->st_rdev;
+	if (file & 0x80)
+		*w++ = 1;
+	if (file & 0x200)
+		w = put_val(w, st->st_size, 8);
+	if (file & 0x400)
+		w = put_val(w, (uint64_t)st->st_blocks * 512, 8);
+	if (file & 0x1000)
+		w = put_val(w, 0, 8);
+	if (file & 0x2000)
+		w = put_val(w, 0, 8);
+name:
+	if (name_ref) {
+		size_t n = strlen(name) + 1;
+		if ((uint8_t *)w + n + 8 > out + cap)
+			return 0;
+		name_ref[0] = (uint32_t)((uint8_t *)w - (uint8_t *)name_ref);
+		name_ref[1] = (uint32_t)n;
+		memcpy(w, name, n);
+		w = (uint32_t *)((uint8_t *)w + ((n + 3) & ~(size_t)3));
+	}
+	size_t len = (uint8_t *)w - out;
+	if (bulk)
+		len = (len + 7) & ~(size_t)7;
+	if (len > cap)
+		return 0;
+	*length = (uint32_t)len;
+	return len;
+}
+
 long darwin_getattrlist(int fd, const char *path, const void *attrlist, void *buf, size_t size, unsigned long options)
 {
 	return darwin_getattrlist_named(fd, path, NULL, attrlist, buf, size, options);
@@ -85,8 +247,8 @@ long darwin_getattrlist_named(int fd, const char *path, const char *name, const 
 
 	if (!al || al->bitmapcount != ATTR_BIT_MAP_COUNT)
 		return -EINVAL;
-	// volume, directory, file and fork groups are not answered here
-	if ((al->common & ~CMN_KNOWN) || al->vol || al->dir || al->file || al->fork)
+	// volume and fork groups are not answered here
+	if ((al->common & ~(CMN_KNOWN | CMN_USERACCESS)) || al->vol || al->fork || (al->dir & ~DIR_KNOWN) || (al->file & ~FILE_KNOWN))
 		return -ENOTSUP;
 	if (fd >= 0)
 		r = fstat(fd, &st);
@@ -95,92 +257,73 @@ long darwin_getattrlist_named(int fd, const char *path, const char *name, const 
 	if (r != 0)
 		return -errno;
 
-	// every attribute lands on a 4-byte boundary after the length word, the name's text follows them all
+	// the last component, as the name of the object
+	const char *p = "";
+	if (name) {
+		p = name;
+	} else if (fd < 0) {
+		const char *slash = strrchr(path, '/');
+		p = slash && slash[1] ? slash + 1 : path;
+	}
 	uint8_t out[2048];
-	uint32_t *w = (uint32_t *)out;
-	uint32_t c = al->common;
-	uint32_t *length = w++;
-
-	if (c & CMN_RETURNED_ATTRS) {
-		*w++ = c & ~CMN_RETURNED_ATTRS;
-		*w++ = 0, *w++ = 0, *w++ = 0, *w++ = 0;
-	}
-	uint32_t *name_ref = NULL;
-	if (c & CMN_NAME) {
-		name_ref = w;
-		w += 2;
-	}
-	if (c & CMN_DEVID)
-		*w++ = (uint32_t)st.st_dev;
-	if (c & CMN_FSID) {
-		*w++ = (uint32_t)st.st_dev;
-		*w++ = 0;
-	}
-	if (c & CMN_OBJTYPE)
-		*w++ = objtype(st.st_mode);
-	if (c & CMN_OBJTAG)
-		*w++ = VT_NON_HFS;
-	if (c & (CMN_OBJID | CMN_OBJPERMANENTID)) {
-		if (c & CMN_OBJID) {
-			*w++ = (uint32_t)st.st_ino;
-			*w++ = 0;
-		}
-		if (c & CMN_OBJPERMANENTID) {
-			*w++ = (uint32_t)st.st_ino;
-			*w++ = 0;
-		}
-	}
-	if (c & CMN_PAROBJID) {
-		*w++ = 0;
-		*w++ = 0;
-	}
-	struct timespec times[4] = { st.st_ctim, st.st_mtim, st.st_ctim, st.st_atim }; // no birth time here: the change time
-	uint32_t tbits[4] = { CMN_CRTIME, CMN_MODTIME, CMN_CHGTIME, CMN_ACCTIME };
-	for (int i = 0; i < 4; i++)
-		if (c & tbits[i]) {
-			memcpy(w, &(int64_t[2]){ times[i].tv_sec, times[i].tv_nsec }, 16);
-			w += 4;
-		}
-	if (c & CMN_OWNERID)
-		*w++ = st.st_uid;
-	if (c & CMN_GRPID)
-		*w++ = st.st_gid;
-	if (c & CMN_ACCESSMASK)
-		*w++ = st.st_mode;
-	if (c & CMN_FLAGS)
-		*w++ = 0;
-	if (c & CMN_FILEID) {
-		uint64_t id = st.st_ino;
-		memcpy(w, &id, 8);
-		w += 2;
-	}
-	if (c & CMN_PARENTID) {
-		uint64_t id = 0;
-		memcpy(w, &id, 8);
-		w += 2;
-	}
-	if (name_ref) {
-		// the last component, as the name of the object
-		const char *p = "";
-		if (name) {
-			p = name;
-		} else if (fd < 0) {
-			const char *slash = strrchr(path, '/');
-			p = slash && slash[1] ? slash + 1 : path;
-		}
-		size_t n = strlen(p) + 1;
-		if ((uint8_t *)w + n > out + sizeof(out))
-			return -ENOMEM;
-		name_ref[0] = (uint32_t)((uint8_t *)w - (uint8_t *)name_ref);
-		name_ref[1] = (uint32_t)n;
-		memcpy(w, p, n);
-		w = (uint32_t *)((uint8_t *)w + ((n + 3) & ~(size_t)3));
-	}
-	*length = (uint32_t)((uint8_t *)w - out);
-	if (*length > size)
+	size_t len = pack(al, &st, p, AT_FDCWD, fd < 0 ? path : NULL, 0, options, 0, out, sizeof(out));
+	if (len == 0)
+		return -ENOMEM;
+	if (len > size)
 		return -ERANGE; // the caller's buffer is too small: Darwin fills in what fits and the length it needed
-	memcpy(buf, out, *length);
+	memcpy(buf, out, len);
 	return 0;
+}
+
+// getattrlistbulk: as many entries of the directory as fit, the count back, 0 at the end
+long darwin_getattrlistbulk(int fd, const void *attrlist, void *buf, size_t size, uint64_t options)
+{
+	const struct attrlist *al = attrlist;
+	struct stat dst;
+
+	if (!al || al->bitmapcount != ATTR_BIT_MAP_COUNT)
+		return -EINVAL;
+	if (al->vol || !(al->common & CMN_NAME) || !(al->common & CMN_RETURNED_ATTRS))
+		return -EINVAL;
+	if (fstat(fd, &dst) != 0)
+		return -errno;
+	if (!S_ISDIR(dst.st_mode))
+		return -ENOTDIR;
+
+	uint8_t *out = buf;
+	size_t used = 0;
+	long count = 0;
+	char raw[8192];
+	off_t pos = lseek(fd, 0, SEEK_CUR);
+	long r = syscall(SYS_getdents64, fd, raw, sizeof(raw));
+	if (r < 0)
+		return -errno;
+	for (long o = 0; o < r;) {
+		struct linux_dirent64 { uint64_t ino; int64_t off; uint16_t reclen; uint8_t type; char name[]; } *d = (void *)(raw + o);
+		o += d->reclen;
+		if (!strcmp(d->name, ".") || !strcmp(d->name, "..")) {
+			pos = d->off;
+			continue;
+		}
+		struct stat st;
+		uint32_t err = 0;
+		if (fstatat(fd, d->name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			err = errno;
+			memset(&st, 0, sizeof(st));
+		}
+		size_t n = pack(al, &st, d->name, fd, d->name, err, options, 1, out + used, size - used);
+		if (n == 0) {
+			if (count == 0)
+				count = -ERANGE;
+			break;
+		}
+		used += n;
+		count++;
+		pos = d->off;
+	}
+	// the next call starts after the last entry that fit
+	lseek(fd, pos, SEEK_SET);
+	return count;
 }
 
 // the attributes setattrlist(2) takes, packed in bit order: times are timespecs, the rest 32-bit words

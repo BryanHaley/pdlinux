@@ -2029,6 +2029,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return darwin_setattrlist(-1, (int)afd, ap, (const void *)a[2], (const void *)a[3], a[4], a[5]);
 	}
 	case 228: return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
+	case 461: return darwin_getattrlistbulk((int)a[0], (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
 	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
 	case 95: case 408: return raw(SYS_fsync, a[0], 0, 0, 0, 0, 0);
