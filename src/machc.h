@@ -36,6 +36,7 @@ int machc_alloc_set(uint32_t *name);
 int machc_list_pids(uint32_t *pairs, int max);
 int machc_move_member(uint32_t member, uint32_t set, uint32_t mode);
 int machc_peek(uint32_t name);
+uint32_t machc_broker_pid(void);
 int machc_port_id(uint32_t name, uint32_t *id);
 int machc_request_notification(uint32_t name, uint32_t id, uint32_t sync, uint32_t notify, uint32_t disp, uint32_t *previous);
 int machc_set_registered(const uint32_t names[3]);

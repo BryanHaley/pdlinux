@@ -148,13 +148,12 @@ long pd_mprotect(void *addr, size_t len, int prot)
 }
 
 // a Darwin mapping sits on a 16 KiB boundary and covers whole 16 KiB pages, the host only guarantees 4 KiB
-long pd_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, int jit)
+static long map_region(void *addr, size_t len, int prot, int flags, int fd, off_t off, int jit, int cfd)
 {
 	int fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
 	int file = !(flags & MAP_ANONYMOUS);
 	int exec = (prot & PROT_EXEC) != 0;
 	int lower_file = exec && file && !(flags & MAP_SHARED);
-	int cfd = lower_file ? pdlinux_lowered_file(fd) : -1;
 	int mprot = lower_file && cfd < 0 ? (prot | PROT_READ | PROT_WRITE) : prot;
 	int srcfd = fd;
 
@@ -216,7 +215,6 @@ long pd_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, int
 		return p;
 	(void)srcfd;
 	if (cfd >= 0) {
-		close(cfd);
 		pd_note_lowered((uint64_t)p, want);
 	} else if (lower_file) {
 		arch_lower_range((void *)p, want, 1, fd, (uint64_t)off);
@@ -228,6 +226,18 @@ long pd_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, int
 		pthread_mutex_unlock(&lock);
 	}
 	return p;
+}
+
+long pd_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, int jit)
+{
+	int lower_file = (prot & PROT_EXEC) && !(flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED);
+	int cfd = lower_file ? pdlinux_lowered_file(fd) : -1;
+	long r = map_region(addr, len, prot, flags, fd, off, jit, cfd);
+
+	// the lowered copy was only needed for the mapping, whatever came of it
+	if (cfd >= 0)
+		close(cfd);
+	return r;
 }
 
 void pd_jit_exec(void)

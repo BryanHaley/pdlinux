@@ -3,9 +3,11 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,7 +24,6 @@
 #define MAX_TASKS 512
 #define MAX_PORTS 16384
 #define MAX_NAMES 4096
-#define MAX_CONNS 1024
 
 #define RIGHT_SEND 1
 #define RIGHT_RECEIVE 2
@@ -75,8 +76,8 @@ static struct port ports[MAX_PORTS];
 // the descriptor a memory entry of the GPU kind keeps, for whoever maps it
 static int memfds[MAX_PORTS];
 static char has_memfd[MAX_PORTS];
-static struct waiter waiters[MAX_CONNS];
-static int nwaiters;
+static struct waiter *waiters;
+static int nwaiters, waiters_cap;
 static int root_task;
 static int btrace; // PDLINUX_MACHD_TRACE: sends and receives, one line each
 // the bootstrap port pid 1 published: launchd sets its own afterwards back to null and hands it to what it starts
@@ -422,6 +423,17 @@ static void send_dropped(int port)
 	if (p->nsend > 0)
 		return;
 	p->nsend = 0;
+	// a memory entry with no receive right and no send right left has no one to map it: its memory goes now
+	if (p->receiver < 0 && port < MAX_PORTS) {
+		char path[96];
+
+		machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)port);
+		unlink(path);
+		if (has_memfd[port]) {
+			close(memfds[port]);
+			has_memfd[port] = 0;
+		}
+	}
 	if (p->receiver < 0 || !p->notify_nosenders)
 		return;
 	int n = p->notify_nosenders;
@@ -565,23 +577,64 @@ static int32_t kobject_reply(struct task *t, struct machd_wire *w, int dest)
 	return 0;
 }
 
+// whether take would succeed, without taking anything
+static int can_take(struct task *t, uint32_t name, int disp)
+{
+	struct entry *e = by_name(t, name);
+
+	if (!e)
+		return 0;
+	switch (disp) {
+	case 19: case 17:
+		return (e->rights & RIGHT_SEND) != 0;
+	case 20: case 21: case 16:
+		return (e->rights & RIGHT_RECEIVE) != 0;
+	case 18:
+		return (e->rights & RIGHT_SEND_ONCE) != 0;
+	}
+	return 0;
+}
+
 static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 {
 	struct header *h = (struct header *)w->msg;
 	int dresult = 0, rresult = 0;
+
+	// the sizes and descriptors come from the guest: they have to fit the request before anything reads them
+	if (len < sizeof(*w) || w->msg_size < sizeof(struct header) || w->msg_size > MACHD_MAX_MSG || w->ool_size > MACHD_MAX_MSG ||
+	    len - sizeof(*w) != (uint64_t)w->msg_size + w->ool_size)
+		return MACHD_SEND_NO_BUFFER;
+	if (!machd_msg_fits(w->msg, w->msg_size, w->ool_size))
+		return MACHD_SEND_INVALID_TYPE;
+	// both rights are checked before either is taken, so a refused send leaves them as they were
+	if (!can_take(t, h->remote, (int)(h->bits & 0x1f)))
+		return MACHD_SEND_INVALID_DEST;
+	if (h->local && (h->bits >> 8 & 0x1f) && !can_take(t, h->local, (int)(h->bits >> 8 & 0x1f)))
+		return MACHD_SEND_INVALID_REPLY;
 	int dest = take(t, h->remote, (int)(h->bits & 0x1f), &dresult);
 
 	if (!dest)
 		return MACHD_SEND_INVALID_DEST;
-	if (ports[dest].kobject)
-		return kobject_reply(t, w, dest);
-	if (ports[dest].receiver < 0)
+	if (ports[dest].kobject) {
+		int32_t kr = kobject_reply(t, w, dest);
+		if (dresult == MACHD_PORT_SEND)
+			unref_sends(dest, 1);
+		return kr;
+	}
+	if (ports[dest].receiver < 0) {
+		if (dresult == MACHD_PORT_SEND)
+			unref_sends(dest, 1);
 		return MACHD_SEND_INVALID_DEST;
+	}
 	int reply = 0;
 	if (h->local && (h->bits >> 8 & 0x1f)) {
 		reply = take(t, h->local, (int)(h->bits >> 8 & 0x1f), &rresult);
-		if (!reply)
+		if (!reply) {
+			// the same name named twice, its right gone with the first
+			if (dresult == MACHD_PORT_SEND)
+				unref_sends(dest, 1);
 			return MACHD_SEND_INVALID_REPLY;
+		}
 	}
 	if (h->bits & 0x80000000u) {
 		uint8_t *d = w->msg + sizeof(struct header) + 4;
@@ -698,6 +751,15 @@ static void destroy_receive(struct task *t, struct entry *e)
 	p->notify_destroyed = 0;
 	if (p->receiver != -1 && p->notify_dead)
 		send_dead_name(e->port);
+	// a thread blocked in a receive on this port is told it died, as the kernel does
+	for (int i = 0; i < nwaiters; i++) {
+		struct entry *we = waiters[i].task == dying_task ? NULL : by_name(&tasks[waiters[i].task], waiters[i].name);
+
+		if (we && we->port == e->port) {
+			send_reply(waiters[i].conn, MACHD_RCV_PORT_DIED, NULL, 0);
+			waiters[i--] = waiters[--nwaiters];
+		}
+	}
 	p->receiver = -1;
 	free_queue(p);
 	e->rights &= ~RIGHT_RECEIVE;
@@ -706,7 +768,24 @@ static void destroy_receive(struct task *t, struct entry *e)
 	(void)t;
 }
 
-static int conn_task[MAX_CONNS];
+// the task each connection is attached to, by descriptor number, grown as descriptors appear
+static int *conn_task;
+static int conn_cap;
+
+static int conn_grow(int fd)
+{
+	if (fd < conn_cap)
+		return 0;
+	int cap = (fd + 256) & ~255;
+	int *p = realloc(conn_task, (size_t)cap * sizeof(*p));
+	if (!p)
+		return -1;
+	for (int i = conn_cap; i < cap; i++)
+		p[i] = -1;
+	conn_task = p;
+	conn_cap = cap;
+	return 0;
+}
 
 // a process that has gone takes its receive rights with it, and the ports nothing names any more are freed for reuse
 static void mark_msg_ports(const struct msg *m, uint8_t *mark)
@@ -772,7 +851,7 @@ static void collect_ports(void)
 			freed++;
 			// the memory of a memory entry lives as long as its port
 			char path[96];
-			snprintf(path, sizeof(path), "/dev/shm/pdlinux.%u.me%d", (unsigned)getuid(), p);
+			machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)p);
 			unlink(path);
 			if (has_memfd[p]) {
 				close(memfds[p]);
@@ -831,7 +910,7 @@ static void reap_tasks(void)
 		if (!tasks[i].used || i == root_task || tasks[i].pid <= 0)
 			continue;
 		int attached = 0;
-		for (int c = 0; c < MAX_CONNS && !attached; c++)
+		for (int c = 0; c < conn_cap && !attached; c++)
 			attached = conn_task[c] == i;
 		if (attached || kill(tasks[i].pid, 0) == 0 || errno != ESRCH)
 			continue;
@@ -1359,9 +1438,14 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			send_reply(fd, MACHD_RCV_TIMED_OUT, NULL, 0);
 			return;
 		}
-		if (nwaiters == MAX_CONNS) {
-			send_reply(fd, MACHD_KERN_RESOURCE_SHORTAGE, NULL, 0);
-			return;
+		if (nwaiters == waiters_cap) {
+			struct waiter *nw = realloc(waiters, (size_t)(waiters_cap + 256) * sizeof(*nw));
+			if (!nw) {
+				send_reply(fd, MACHD_KERN_RESOURCE_SHORTAGE, NULL, 0);
+				return;
+			}
+			waiters = nw;
+			waiters_cap += 256;
 		}
 		waiters[nwaiters++] = (struct waiter){ fd, ti, a[0], a[1], a[3],
 		                                       (int32_t)a[2] < 0 ? 0 : now_ms() + (uint64_t)(int32_t)a[2] };
@@ -1425,8 +1509,47 @@ static void log_end(const char *what, int sig)
 	}
 }
 
+// the files of every memory entry still alive, for a broker on its way out
+static void unlink_entries(void)
+{
+	char path[96];
+
+	for (int p = 1; p < MAX_PORTS; p++)
+		if (ports[p].used) {
+			machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)p);
+			unlink(path);
+		}
+}
+
+// the files a broker that is gone left behind: the ones named for a process that no longer runs
+static void sweep_entries(void)
+{
+	char prefix[48], path[128];
+	struct dirent *e;
+	DIR *dir = opendir("/dev/shm");
+
+	if (!dir)
+		return;
+	snprintf(prefix, sizeof(prefix), "pdlinux.%u.", (unsigned)getuid());
+	while ((e = readdir(dir))) {
+		unsigned pid;
+		char tail[16];
+
+		if (strncmp(e->d_name, prefix, strlen(prefix)) != 0 || sscanf(e->d_name + strlen(prefix), "%u.%15s", &pid, tail) != 2 ||
+		    strncmp(tail, "me", 2) != 0 || pid == (unsigned)getpid())
+			continue;
+		if (kill((pid_t)pid, 0) == 0 || errno != ESRCH)
+			continue;
+		snprintf(path, sizeof(path), "/dev/shm/%s", e->d_name);
+		unlink(path);
+	}
+	closedir(dir);
+}
+
 static void on_fatal(int sig)
 {
+	if (sig != SIGSEGV && sig != SIGBUS && sig != SIGILL && sig != SIGFPE)
+		unlink_entries();
 	log_end("killed by signal", sig);
 	signal(sig, SIG_DFL);
 	raise(sig);
@@ -1437,15 +1560,20 @@ int machd_main(const char *given)
 {
 	char path[256];
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
-	static struct pollfd pfds[MAX_CONNS];
+	struct pollfd *pfds = NULL;
 	static uint8_t payload[MACHD_MAX_WIRE];
-	int npfds = 0, had_clients = 0;
+	int npfds = 0, pfds_cap = 0, had_clients = 0;
+	uint64_t accept_resume = 0; // while the listener cannot accept, it is left out of the poll until then
 	uint64_t last_reap = 0, idle_since = 0;
 
 	signal(SIGPIPE, SIG_IGN);
 	btrace = getenv("PDLINUX_MACHD_TRACE") != NULL;
-	for (int i = 0; i < MAX_CONNS; i++)
-		conn_task[i] = -1;
+	// every client thread is a descriptor here, and every GPU memory entry one more
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+		rl.rlim_cur = rl.rlim_max;
+		setrlimit(RLIMIT_NOFILE, &rl);
+	}
 	if (given)
 		snprintf(path, sizeof(path), "%s", given);
 	else
@@ -1476,7 +1604,13 @@ int machd_main(const char *given)
 		for (size_t k = 0; k < sizeof(sigs) / sizeof(sigs[0]); k++)
 			signal(sigs[k], on_fatal);
 		log_end("started, socket", 0);
+		sweep_entries();
 	}
+	if (!(pfds = malloc(64 * sizeof(*pfds)))) {
+		perror("pdlinux-machd");
+		return 1;
+	}
+	pfds_cap = 64;
 	pfds[npfds++] = (struct pollfd){ ls, POLLIN, 0 };
 	for (;;) {
 		int timeout = -1;
@@ -1495,10 +1629,19 @@ int machd_main(const char *given)
 				break;
 		} else
 			idle_since = 0;
+		if (accept_resume) {
+			int left = accept_resume > now ? (int)(accept_resume - now) : 0;
+			if (timeout < 0 || left < timeout)
+				timeout = left;
+		}
 		if (timeout < 0 || timeout > 2000)
 			timeout = 2000;
 		poll(pfds, (nfds_t)npfds, timeout);
 		now = now_ms();
+		if (accept_resume && now >= accept_resume) {
+			pfds[0].fd = ls;
+			accept_resume = 0;
+		}
 		if (now - last_reap >= 2000) {
 			reap_tasks();
 			last_reap = now;
@@ -1514,11 +1657,25 @@ int machd_main(const char *given)
 			int fd = pfds[i].fd;
 			if (fd == ls) {
 				int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
-				if (c >= 0 && c < MAX_CONNS && npfds < MAX_CONNS) {
-					pfds[npfds++] = (struct pollfd){ c, POLLIN, 0 };
-					had_clients = 1;
-				} else if (c >= 0)
+				if (c < 0) {
+					// out of descriptors or memory: the listener stays readable, so leave it out for a moment
+					if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) {
+						pfds[0].fd = -1;
+						accept_resume = now + 100;
+					}
+					continue;
+				}
+				if (npfds == pfds_cap) {
+					struct pollfd *np = realloc(pfds, (size_t)(pfds_cap * 2) * sizeof(*np));
+					if (np)
+						pfds = np, pfds_cap *= 2;
+				}
+				if (npfds == pfds_cap || conn_grow(c) != 0) {
 					close(c);
+					continue;
+				}
+				pfds[npfds++] = (struct pollfd){ c, POLLIN, 0 };
+				had_clients = 1;
 				continue;
 			}
 			struct machd_request rq;
@@ -1531,6 +1688,7 @@ int machd_main(const char *given)
 		}
 	}
 	unlink(path);
+	unlink_entries();
 	log_end("exits, every client is gone, status", 0);
 	return 0;
 }

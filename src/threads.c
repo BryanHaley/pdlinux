@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <setjmp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -81,21 +82,49 @@ uint32_t darwin_thread_port_tid(uint32_t port)
 	return atomic_load(&port_tid[(port >> 8) % MAX_PORTS]);
 }
 
+// where a Darwin thread goes when it ends: back to the host thread's own frame, off the signal stack the call ran on, so the
+// stacks can be given up and the host thread can return through libc, which frees its stack and thread data
+static __thread sigjmp_buf leave_env;
+static __thread int leave_ready;
+static __thread uint64_t leave_stack, leave_size;
+#ifndef PD_ARM64
+static __thread void *trap_stack;
+#endif
+
+static void thread_leave(void)
+{
+	leave_ready = 0;
+#ifdef PD_ARM64
+	PD_THREAD_EXIT();
+#else
+	stack_t off = { .ss_flags = SS_DISABLE };
+
+	sigaltstack(&off, NULL);
+	if (trap_stack)
+		munmap(trap_stack, TRAP_STACK);
+	trap_stack = NULL;
+#endif
+	if (leave_size)
+		syscall(SYS_munmap, leave_stack, leave_size);
+}
+
 // the per-thread state syscall user dispatch needs: a stack for the trap handler and this thread's own selector
 int darwin_thread_trap_setup(void)
 {
 #ifdef PD_ARM64
 	arch_init_thread();
 	return 0;
-#endif
+#else
 	stack_t ss = { .ss_size = TRAP_STACK };
 
 	ss.ss_sp = mmap(NULL, TRAP_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (ss.ss_sp == MAP_FAILED || sigaltstack(&ss, NULL) != 0)
+	if (ss.ss_sp == MAP_FAILED)
 		return -1;
-#ifdef PD_ARM64
-	return 0;
-#else
+	if (sigaltstack(&ss, NULL) != 0) {
+		munmap(ss.ss_sp, TRAP_STACK);
+		return -1;
+	}
+	trap_stack = ss.ss_sp;
 	return prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, (unsigned long)pdlinux_allowed_start,
 	             (unsigned long)(pdlinux_allowed_end - pdlinux_allowed_start), &dispatch_selector);
 #endif
@@ -194,6 +223,11 @@ static void *trampoline(void *p)
 #ifdef PD_ARM64
 	e.tp = pd_darwin_tp;
 #endif
+	if (sigsetjmp(leave_env, 1)) {
+		thread_leave();
+		return NULL;
+	}
+	leave_ready = 1;
 	dispatch_selector = SELECTOR_BLOCK;
 	pdlinux_enter_thread(&e);
 	__builtin_unreachable();
@@ -247,7 +281,11 @@ long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, ui
 	(void)port;
 	if (sem && signal_semaphore)
 		signal_semaphore(sem);
-	PD_THREAD_EXIT();
+	// the call runs in a signal handler on the thread's signal stack, and the Darwin stack is the one it interrupted: both
+	// are given up from the host frame, after the jump
+	leave_stack = stack, leave_size = size;
+	if (leave_ready)
+		siglongjmp(leave_env, 1);
 	if (size)
 		syscall(SYS_munmap, stack, size);
 	syscall(SYS_exit, 0);
@@ -360,8 +398,14 @@ static void *wq_worker(void *p)
 #ifdef PD_ARM64
 	e.tp = pd_darwin_tp;
 #endif
+	if (sigsetjmp(leave_env, 1)) {
+		thread_leave();
+		return NULL;
+	}
+	leave_ready = 1;
 	dispatch_selector = SELECTOR_BLOCK;
 	pdlinux_enter_thread(&e);
+	return NULL;
 }
 
 static int wq_spawn(const struct request *r)

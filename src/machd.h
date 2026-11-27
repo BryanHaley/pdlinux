@@ -6,6 +6,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
 #define MACHD_MAX_MSG (256 * 1024)
 
@@ -38,6 +41,8 @@ enum {
 #define MACHD_RCV_INVALID_NAME 0x10004002
 #define MACHD_RCV_TIMED_OUT 0x10004003
 #define MACHD_RCV_TOO_LARGE 0x10004004
+#define MACHD_RCV_PORT_DIED 0x10004009
+#define MACHD_RCV_INTERRUPTED 0x10004005
 
 struct machd_request {
 	uint32_t op, len;
@@ -60,6 +65,53 @@ struct machd_wire {
 
 // the most one message can take on the wire: the header, a body and an out-of-line part of the largest size each, a trailer
 #define MACHD_MAX_WIRE (sizeof(struct machd_wire) + MACHD_MAX_MSG * 2 + 128)
+
+// a complex message whose descriptor count and out-of-line offsets and sizes fit its body and its out-of-line part:
+// a port descriptor takes 12 bytes, an out-of-line one 16 after the 24-byte header and the count
+static inline int machd_msg_fits(const uint8_t *msg, uint32_t msg_size, uint32_t ool_size)
+{
+	uint32_t bits, count, pos = 28;
+
+	if (msg_size < 24)
+		return 0;
+	memcpy(&bits, msg, 4);
+	if (!(bits & 0x80000000u))
+		return 1;
+	if (msg_size < 28)
+		return 0;
+	memcpy(&count, msg + 24, 4);
+	if (count > (msg_size - 28) / 12)
+		return 0;
+	for (uint32_t i = 0; i < count; i++) {
+		uint8_t type;
+		uint64_t off, size;
+		uint32_t n;
+
+		if (msg_size - pos < 12)
+			return 0;
+		type = msg[pos + 11];
+		if (type == 0) {
+			pos += 12;
+			continue;
+		}
+		if ((type != 1 && type != 2) || msg_size - pos < 16)
+			return 0;
+		memcpy(&off, msg + pos, 8);
+		memcpy(&n, msg + pos + 12, 4);
+		size = (uint64_t)n * (type == 2 ? 4 : 1);
+		if (off > ool_size || size > ool_size - off)
+			return 0;
+		pos += 16;
+	}
+	return 1;
+}
+
+// the file behind a memory entry, named by the broker that made it as well as by the port, since every broker numbers its
+// ports from 1 and two brokers of one user would share the names
+static inline void machd_entry_path(char *path, size_t size, uint32_t broker_pid, uint32_t port)
+{
+	snprintf(path, size, "/dev/shm/pdlinux.%u.%u.me%u", (unsigned)getuid(), broker_pid, port);
+}
 
 void machd_path(char *buf, size_t size);
 int machd_main(const char *path);

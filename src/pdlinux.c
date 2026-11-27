@@ -183,7 +183,7 @@ static void map_image(const char *path, struct image *img, int slid)
 #ifdef PD_ARM64
 			// no code in memory carries a PAC instruction, an svc or a tpidrro read as it came from the file
 			if (seg->initprot & 4)
-				arch_lower_image(img->slide, file);
+				arch_lower_image(img->slide, file, (size_t)st.st_size);
 #endif
 			if (mprotect(at, seg->vmsize, prot_of(seg->initprot)) != 0)
 				die("cannot protect segment", seg->segname);

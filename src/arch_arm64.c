@@ -269,38 +269,164 @@ static void lower_span(uint64_t addr, uint64_t len)
 		sync_code((void *)lo, hi - lo);
 }
 
-// ---- Mach-O walking ----
+// Mach-O walking
 
 #define LC_SEGMENT_64 0x19
 #define LC_DATA_IN_CODE 0x29
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000u
 #define S_ATTR_SOME_INSTRUCTIONS 0x400u
+#define MAX_CMDS_SIZE (16u << 20)
 
 struct mh64 { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved; };
 struct lc { uint32_t cmd, cmdsize; };
 struct seg64 { uint32_t cmd, cmdsize; char name[16]; uint64_t vmaddr, vmsize, fileoff, filesize; int32_t maxprot, initprot; uint32_t nsects, flags; };
 struct sect64 { char sectname[16], segname[16]; uint64_t addr, size; uint32_t offset, align, reloff, nreloc, flags, r1, r2, r3; };
+struct dic { uint32_t off, len; };
 
-// the lowering of an image the loader mapped itself: its instruction sections at their slid addresses
-void arch_lower_image(uint64_t slide, const uint8_t *macho)
+// the next load command of avail bytes, or NULL at the end or at one that is malformed
+static const struct lc *lc_next(const uint8_t *cmds, size_t avail, uint32_t ncmds, uint32_t *i, size_t *pos)
+{
+	const struct lc *c;
+
+	if (*i >= ncmds || avail - *pos < sizeof(*c))
+		return NULL;
+	c = (const void *)(cmds + *pos);
+	if (c->cmdsize < sizeof(*c) || (c->cmdsize & 3) || c->cmdsize > avail - *pos)
+		return NULL;
+	*pos += c->cmdsize;
+	(*i)++;
+	return c;
+}
+
+// the sections of a segment command, when the command is big enough to hold them
+static const struct sect64 *seg_sections(const struct lc *c, uint32_t *n)
+{
+	const struct seg64 *sg = (const void *)c;
+
+	if (c->cmd != LC_SEGMENT_64 || c->cmdsize < sizeof(*sg) || (c->cmdsize - sizeof(*sg)) / sizeof(struct sect64) < sg->nsects)
+		return NULL;
+	*n = sg->nsects;
+	return (const void *)(sg + 1);
+}
+
+static int is_code(const struct sect64 *sc)
+{
+	return (sc->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0;
+}
+
+static int dic_cmp(const void *a, const void *b)
+{
+	uint32_t x = ((const struct dic *)a)->off, y = ((const struct dic *)b)->off;
+
+	return x < y ? -1 : x > y;
+}
+
+// the data-in-code entries of a Mach-O slice, sorted by offset, or none; the command says where the table lies
+static int dic_location(const uint8_t *cmds, size_t avail, uint32_t ncmds, uint32_t *off, uint32_t *size)
+{
+	uint32_t i = 0;
+	size_t pos = 0;
+	const struct lc *c;
+
+	while ((c = lc_next(cmds, avail, ncmds, &i, &pos)))
+		if (c->cmd == LC_DATA_IN_CODE && c->cmdsize >= 16) {
+			const uint32_t *d = (const void *)c;
+			*off = d[2], *size = d[3];
+			return 1;
+		}
+	return 0;
+}
+
+static struct dic *dic_parse(const uint8_t *raw, uint32_t size, size_t *n)
+{
+	size_t count = size / 8;
+	struct dic *d = count ? malloc(count * sizeof(*d)) : NULL;
+
+	*n = 0;
+	if (!d)
+		return NULL;
+	for (size_t k = 0; k < count; k++) {
+		d[k].off = *(const uint32_t *)(raw + k * 8);
+		d[k].len = *(const uint16_t *)(raw + k * 8 + 4);
+	}
+	qsort(d, count, sizeof(*d), dic_cmp);
+	*n = count;
+	return d;
+}
+
+// the words of an instruction section lowered, but the data in code left alone; w holds the slice's bytes from foff on
+static size_t lower_code(uint32_t *w, size_t n, uint64_t foff, const struct dic *dic, size_t nd)
+{
+	size_t changed = 0, x = 0, i = 0, lo = 0, hi = nd;
+
+	// the first entry that starts after the section does
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+
+		if (dic[mid].off <= foff)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	i = lo ? lo - 1 : 0;
+	while (x < n) {
+		uint64_t at = foff + (uint64_t)x * 4;
+		size_t run = n - x;
+
+		while (i < nd && (uint64_t)dic[i].off + dic[i].len <= at)
+			i++;
+		if (i < nd && dic[i].off <= at) {
+			x += ((uint64_t)dic[i].off + dic[i].len - at + 3) / 4;
+			i++;
+			continue;
+		}
+		if (i < nd) {
+			uint64_t gap = ((uint64_t)dic[i].off - at + 3) / 4;
+
+			if (gap < run)
+				run = gap;
+		}
+		changed += lower_words(w + x, run);
+		x += run;
+	}
+	return changed;
+}
+
+// the lowering of an image the loader mapped itself: its instruction sections at their slid addresses, the data in code
+// left as it is; macho is the slice of len bytes the segments were copied from
+void arch_lower_image(uint64_t slide, const uint8_t *macho, size_t len)
 {
 	const struct mh64 *mh = (const void *)macho;
-	const uint8_t *p = macho + sizeof(*mh);
+	size_t avail, nd = 0, pos = 0;
+	uint32_t i = 0, doff, dsize;
+	struct dic *dic = NULL;
+	const struct lc *c;
 
-	for (uint32_t i = 0; i < mh->ncmds; i++, p += ((const struct lc *)p)->cmdsize) {
-		const struct lc *c = (const void *)p;
+	if (len < sizeof(*mh) || mh->sizeofcmds > len - sizeof(*mh))
+		return;
+	avail = mh->sizeofcmds;
+	if (dic_location(macho + sizeof(*mh), avail, mh->ncmds, &doff, &dsize) && doff <= len && dsize <= len - doff)
+		dic = dic_parse(macho + doff, dsize, &nd);
+	while ((c = lc_next(macho + sizeof(*mh), avail, mh->ncmds, &i, &pos))) {
+		const struct seg64 *sg = (const void *)c;
+		uint32_t n;
+		const struct sect64 *sc = seg_sections(c, &n);
 
-		if (c->cmd != LC_SEGMENT_64)
+		if (!sc || !(sg->initprot & 4))
 			continue;
-		const struct seg64 *sg = (const void *)p;
-		const struct sect64 *sc = (const void *)(sg + 1);
+		for (uint32_t k = 0; k < n; k++) {
+			uint64_t addr = sc[k].addr + slide, lo = (addr + 3) & ~3ull, hi = (addr + sc[k].size) & ~3ull;
 
-		if (!(sg->initprot & 4))
-			continue;
-		for (uint32_t k = 0; k < sg->nsects; k++)
-			if (sc[k].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
-				lower_span(sc[k].addr + slide, sc[k].size);
+			if (!is_code(&sc[k]) || hi <= lo)
+				continue;
+			// a zero-fill section has no file bytes to name data in code by
+			size_t changed = sc[k].offset ? lower_code((uint32_t *)lo, (hi - lo) / 4, sc[k].offset + (lo - addr), dic, nd)
+			                              : lower_words((uint32_t *)lo, (hi - lo) / 4);
+			if (changed)
+				sync_code((void *)lo, hi - lo);
+		}
 	}
+	free(dic);
 }
 
 // the lowering of a whole file held in memory, every arm64 slice of it, skipping what the file marks as data in code
@@ -329,50 +455,28 @@ void arch_lower_file_buffer(uint8_t *buf, size_t len)
 	for (int k = 0; k < ns; k++) {
 		uint8_t *base = buf + slices[k][0];
 		const struct mh64 *mh = (const void *)base;
-		const uint8_t *p = base + sizeof(*mh);
-		struct { uint32_t off, len; } dic[1024];
-		size_t ndic = 0;
+		size_t nd = 0, pos = 0;
+		uint32_t i = 0, doff, dsize;
+		struct dic *dic = NULL;
+		const struct lc *c;
 
-		if (slices[k][0] + slices[k][1] > len || mh->magic != 0xfeedfacf || mh->cputype != 0x0100000c)
+		if (slices[k][0] > len || slices[k][1] > len - slices[k][0] || slices[k][1] < sizeof(*mh) || mh->magic != 0xfeedfacf ||
+		    mh->cputype != 0x0100000c || mh->sizeofcmds > slices[k][1] - sizeof(*mh))
 			continue;
-		for (uint32_t i = 0; i < mh->ncmds; i++, p += ((const struct lc *)p)->cmdsize) {
-			if (((const struct lc *)p)->cmd == LC_DATA_IN_CODE) {
-				const uint32_t *d = (const uint32_t *)p;
-				const uint8_t *e = base + d[2];
+		if (dic_location(base + sizeof(*mh), mh->sizeofcmds, mh->ncmds, &doff, &dsize) && doff <= slices[k][1] &&
+		    dsize <= slices[k][1] - doff)
+			dic = dic_parse(base + doff, dsize, &nd);
+		while ((c = lc_next(base + sizeof(*mh), mh->sizeofcmds, mh->ncmds, &i, &pos))) {
+			uint32_t n;
+			const struct sect64 *sc = seg_sections(c, &n);
 
-				for (uint32_t n = 0; n < d[3] / 8 && ndic < 1024 && d[2] + d[3] <= slices[k][1]; n++, e += 8) {
-					dic[ndic].off = *(const uint32_t *)e;
-					dic[ndic].len = *(const uint16_t *)(e + 4);
-					ndic++;
-				}
-			}
-		}
-		p = base + sizeof(*mh);
-		for (uint32_t i = 0; i < mh->ncmds; i++, p += ((const struct lc *)p)->cmdsize) {
-			if (((const struct lc *)p)->cmd != LC_SEGMENT_64)
-				continue;
-			const struct seg64 *sg = (const void *)p;
-			const struct sect64 *sc = (const void *)(sg + 1);
-
-			for (uint32_t j = 0; j < sg->nsects; j++) {
-				if (!(sc[j].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) || !sc[j].offset ||
-				    (uint64_t)sc[j].offset + sc[j].size > slices[k][1])
+			for (uint32_t j = 0; sc && j < n; j++) {
+				if (!is_code(&sc[j]) || !sc[j].offset || (uint64_t)sc[j].offset + sc[j].size > slices[k][1] || (sc[j].offset & 3))
 					continue;
-				uint32_t *w = (uint32_t *)(base + sc[j].offset);
-				size_t n = sc[j].size / 4;
-
-				for (size_t x = 0; x < n; x++) {
-					uint32_t off = sc[j].offset + (uint32_t)x * 4;
-					int skip = 0;
-
-					for (size_t d = 0; d < ndic; d++)
-						if (off >= dic[d].off && off < dic[d].off + dic[d].len)
-							skip = 1;
-					if (!skip)
-						w[x] = lower_word(w[x]);
-				}
+				lower_code((uint32_t *)(base + sc[j].offset), sc[j].size / 4, sc[j].offset, dic, nd);
 			}
 		}
+		free(dic);
 	}
 }
 
@@ -405,15 +509,21 @@ void arch_lower_range(void *addr, size_t len, int is_file, int fd, uint64_t file
 				break;
 			}
 		}
-		if (!found || pread(fd, head, sizeof(head), (off_t)slice) < 32)
+		if (!found || (n = pread(fd, head, sizeof(head), (off_t)slice)) < 32)
 			return;
 	}
 	const struct mh64 *mh = (const void *)head;
 
-	if (mh->magic != 0xfeedfacf || (mh->cputype != 0x0100000c))
+	if (mh->magic != 0xfeedfacf || (mh->cputype != 0x0100000c) || mh->sizeofcmds > MAX_CMDS_SIZE ||
+	    (sizeof(*mh) + mh->sizeofcmds <= sizeof(head) && sizeof(*mh) + mh->sizeofcmds > (size_t)n))
 		return;
-	size_t need = sizeof(*mh) + mh->sizeofcmds;
+	size_t need = sizeof(*mh) + mh->sizeofcmds, nd = 0, pos = 0;
 	uint8_t *cmds = head;
+	uint8_t *raw = NULL;
+	uint32_t i = 0, doff, dsize;
+	struct dic *dic = NULL;
+	const struct lc *c;
+
 	if (need > sizeof(head)) {
 		cmds = malloc(need);
 		if (!cmds || pread(fd, cmds, need, (off_t)slice) != (ssize_t)need) {
@@ -421,17 +531,19 @@ void arch_lower_range(void *addr, size_t len, int is_file, int fd, uint64_t file
 			return;
 		}
 	}
-	const uint8_t *p = cmds + sizeof(*mh);
-	for (uint32_t i = 0; i < mh->ncmds; i++, p += ((const struct lc *)p)->cmdsize) {
-		const struct lc *c = (const void *)p;
+	const uint8_t *lcs = cmds + sizeof(*mh);
+	// the table of data in code lies elsewhere in the file
+	if (dic_location(lcs, mh->sizeofcmds, mh->ncmds, &doff, &dsize) && dsize && dsize <= MAX_CMDS_SIZE && (raw = malloc(dsize))) {
+		if (pread(fd, raw, dsize, (off_t)(slice + doff)) == (ssize_t)dsize)
+			dic = dic_parse(raw, dsize, &nd);
+		free(raw);
+	}
+	while ((c = lc_next(lcs, mh->sizeofcmds, mh->ncmds, &i, &pos))) {
+		uint32_t cnt;
+		const struct sect64 *sc = seg_sections(c, &cnt);
 
-		if (c->cmd != LC_SEGMENT_64)
-			continue;
-		const struct seg64 *sg = (const void *)p;
-		const struct sect64 *sc = (const void *)(sg + 1);
-
-		for (uint32_t k = 0; k < sg->nsects; k++) {
-			if (!(sc[k].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) || !sc[k].offset)
+		for (uint32_t k = 0; sc && k < cnt; k++) {
+			if (!is_code(&sc[k]) || !sc[k].offset)
 				continue;
 			uint64_t lo = slice + sc[k].offset, hi = lo + sc[k].size;
 
@@ -441,9 +553,13 @@ void arch_lower_range(void *addr, size_t len, int is_file, int fd, uint64_t file
 				lo = fileoff;
 			if (hi > fileoff + len)
 				hi = fileoff + len;
-			lower_span((uint64_t)addr + (lo - fileoff), hi - lo);
+			uint64_t from = (uint64_t)addr + (lo - fileoff), a = (from + 3) & ~3ull, e = (from + (hi - lo)) & ~3ull;
+
+			if (e > a && lower_code((uint32_t *)a, (e - a) / 4, lo - slice + (a - from), dic, nd))
+				sync_code((void *)a, e - a);
 		}
 	}
+	free(dic);
 	if (cmds != head)
 		free(cmds);
 }

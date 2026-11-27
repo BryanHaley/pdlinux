@@ -107,30 +107,90 @@ static int open_socket(void)
 	return -1;
 }
 
+// all of an iovec onto the socket, across partial sends and signals
+static int send_all(int fd, struct iovec *v, int n)
+{
+	while (n > 0) {
+		ssize_t r = sendmsg(fd, &(struct msghdr){ .msg_iov = v, .msg_iovlen = (size_t)n }, MSG_NOSIGNAL);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		while (n > 0 && (size_t)r >= v->iov_len) {
+			r -= (ssize_t)v->iov_len;
+			v++, n--;
+		}
+		if (n > 0) {
+			v->iov_base = (uint8_t *)v->iov_base + r;
+			v->iov_len -= (size_t)r;
+		}
+	}
+	return 0;
+}
+
+// exactly n bytes; a signal before the first byte fails with EINTR when the caller can take it, later ones are retried
+static int read_exact(int fd, void *buf, size_t n, int interruptible)
+{
+	uint8_t *p = buf;
+	size_t got = 0;
+
+	while (got < n) {
+		ssize_t r = recv(fd, p + got, n - got, 0);
+		if (r > 0) {
+			got += (size_t)r;
+			continue;
+		}
+		if (r < 0 && errno == EINTR) {
+			if (interruptible && !got)
+				return -1;
+			continue;
+		}
+		if (r == 0 || errno == EAGAIN)
+			errno = ECONNRESET;
+		return -1;
+	}
+	return 0;
+}
+
+// a call and its reply; with interruptible, a signal during the wait drops the connection (the broker drops the
+// waiter with it) and fails with EINTR, so no reply is left unread on a connection that stays in use
 static int call_on(int fd, uint32_t op, const void *a, uint32_t alen, const void *b, uint32_t blen, void *out,
-                   uint32_t outmax, uint32_t *outlen)
+                   uint32_t outmax, uint32_t *outlen, int interruptible)
 {
 	struct machd_request rq = { op, alen + blen };
 	struct iovec v[3] = { { &rq, sizeof(rq) }, { (void *)a, alen }, { (void *)b, blen } };
 	struct machd_reply r;
 
 	errno = 0;
-	if (sendmsg(fd, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 3 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + alen + blen))
+	if (send_all(fd, v, 3) != 0)
 		return -1;
-	if (recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r)) {
-		if (errno == 0 || errno == EAGAIN)
-			errno = ECONNRESET;
+	if (read_exact(fd, &r, sizeof(r), interruptible) != 0)
+		goto fail;
+	if (r.len > outmax) {
+		// the reply is too big for the caller: take it off the connection
+		uint8_t skip[256];
+		for (uint32_t left = r.len; left;) {
+			uint32_t n = left < sizeof(skip) ? left : (uint32_t)sizeof(skip);
+			if (read_exact(fd, skip, n, 0) != 0)
+				return -1;
+			left -= n;
+		}
 		return -1;
 	}
-	if (r.len > outmax)
+	if (r.len && read_exact(fd, out, r.len, 0) != 0)
 		return -1;
-	if (r.len && recv(fd, out, r.len, MSG_WAITALL) != (ssize_t)r.len) {
-		errno = ECONNRESET;
-		return -1;
-	}
 	if (outlen)
 		*outlen = r.len;
 	return r.status;
+fail:
+	if (errno == EINTR) {
+		close(fd);
+		if (fd == conn)
+			conn = -1;
+		errno = EINTR;
+	}
+	return -1;
 }
 
 // this thread's connection, attached to the task; the first one in a process creates or rejoins the task
@@ -151,7 +211,7 @@ static int connection(void)
 		int r;
 		if (exec_task) {
 			args[0] = exec_task, args[1] = (uint32_t)getpid();
-			r = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL);
+			r = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL, 0);
 			if (r == 0)
 				id = exec_task;
 		}
@@ -159,7 +219,7 @@ static int connection(void)
 			const char *pid1 = getenv("PDLINUX_PID1");
 			uint32_t hello[3] = { (uint32_t)getpid(), parent_task, pid1 && atol(pid1) == (long)getpid() };
 			uint32_t reply[2] = { 0, 0 };
-			r = call_on(conn, MACHD_HELLO, hello, 12, NULL, 0, reply, 8, &len);
+			r = call_on(conn, MACHD_HELLO, hello, 12, NULL, 0, reply, 8, &len, 0);
 			id = r == 0 ? reply[0] : 0;
 			own_dpid = r == 0 ? reply[1] : 0;
 		}
@@ -170,7 +230,7 @@ static int connection(void)
 	}
 	pthread_mutex_unlock(&init_lock);
 	uint32_t args[2] = { task_id, (uint32_t)getpid() };
-	int attach = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL);
+	int attach = call_on(conn, MACHD_ATTACH, args, 8, NULL, 0, NULL, 0, NULL, 0);
 	if (attach != 0) {
 		if (attach < 0)
 			broker_gone();
@@ -208,12 +268,12 @@ static int simple(uint32_t op, const uint32_t *args, int n, uint32_t *out)
 		pd_log("pdlinux: Mach broker call %u: no connection (task %u)\n", op, task_id);
 		return MACHD_KERN_RESOURCE_SHORTAGE;
 	}
-	int r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len);
+	int r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len, 0);
 	// a dropped connection: attach again once, the broker has to be the same one
-	if (r < 0 && errno != EINTR) {
+	if (r < 0) {
 		close(conn);
 		conn = -1;
-		if ((fd = connection()) < 0 || (r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len)) < 0)
+		if ((fd = connection()) < 0 || (r = call_on(fd, op, args, (uint32_t)n * 4, NULL, 0, out, out ? 4 : 0, &len, 0)) < 0)
 			broker_gone();
 	}
 	if (r == MACHD_KERN_RESOURCE_SHORTAGE)
@@ -286,35 +346,42 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 	h->voucher = hdr->voucher, h->id = hdr->id;
 	uint8_t *data = w->msg + size;
 	if (h->bits & 0x80000000u) {
-		uint32_t count = *(uint32_t *)(w->msg + sizeof(struct header));
-		uint8_t *d = w->msg + sizeof(struct header) + 4;
+		uint32_t count, pos = sizeof(struct header) + 4;
+		if (size < pos)
+			return MACHD_SEND_INVALID_TYPE;
+		memcpy(&count, w->msg + sizeof(struct header), 4);
+		if (count > (size - pos) / 12)
+			return MACHD_SEND_INVALID_TYPE;
 		for (uint32_t i = 0; i < count; i++) {
+			uint8_t *d = w->msg + pos;
+			if (size - pos < 12)
+				return MACHD_SEND_INVALID_TYPE;
 			uint8_t type = d[11];
 			if (type == 0) {
 				// our own task port travels as the broker's port standing for this task
 				if (*(uint32_t *)d == MACHD_TASK_SELF)
 					*(uint32_t *)d = machc_task_port();
-				d += 12;
+				pos += 12;
 				continue;
 			}
-			if (type != 1 && type != 2)
+			if ((type != 1 && type != 2) || size - pos < 16)
 				return MACHD_SEND_INVALID_TYPE;
 			uint64_t addr = *(uint64_t *)d;
 			// an out-of-line port array counts names, 4 bytes each
-			uint32_t len = *(uint32_t *)(d + 12) * (type == 2 ? 4 : 1);
+			uint64_t len = (uint64_t)*(uint32_t *)(d + 12) * (type == 2 ? 4 : 1);
+			if (ool + len > MACHD_MAX_MSG)
+				return MACHD_SEND_NO_BUFFER;
 			if (type == 2)
 				for (uint32_t k = 0; k < len / 4; k++)
 					if (((uint32_t *)addr)[k] == MACHD_TASK_SELF)
 						((uint32_t *)addr)[k] = machc_task_port();
-			if (ool + len > MACHD_MAX_MSG)
-				return MACHD_SEND_NO_BUFFER;
 			if (len)
 				memcpy(data + ool, (void *)addr, len);
 			*(uint64_t *)d = ool;
 			if (d[8] && len) // deallocate: the sender gives the memory up
 				munmap((void *)(addr & ~4095ull), ((addr & 4095) + len + 4095) & ~4095ull); /* host pages */
-			ool += len;
-			d += 16;
+			ool += (uint32_t)len;
+			pos += 16;
 		}
 	}
 	w->msg_size = size;
@@ -335,9 +402,8 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 	struct machd_reply r;
 	struct iovec v[2] = { { &rq, sizeof(rq) }, { w, total } };
 	errno = 0;
-	if (sendmsg(fd, &(struct msghdr){ .msg_iov = v, .msg_iovlen = 2 }, MSG_NOSIGNAL) != (ssize_t)(sizeof(rq) + total) || recv(fd, &r, sizeof(r), MSG_WAITALL) != sizeof(r)) {
-		if (errno != EINTR)
-			broker_gone();
+	if (send_all(fd, v, 2) != 0 || read_exact(fd, &r, sizeof(r), 0) != 0) {
+		broker_gone();
 		return MACHD_SEND_INVALID_DEST;
 	}
 	return r.status;
@@ -354,13 +420,18 @@ int machc_recv(uint32_t name, void *out, uint32_t max, int32_t timeout_ms, uint3
 		return MACHD_RCV_INVALID_NAME;
 	if (!buf && !(buf = malloc(MACHD_MAX_WIRE)))
 		return MACHD_RCV_INVALID_NAME;
-	int r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len);
+	int r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len, 1);
 	// the broker dropped this thread's connection: attach again, a run loop cannot take a receive that fails
-	if (r < 0 && errno != EINTR) {
+	if (r < 0 && errno == EINTR)
+		return MACHD_RCV_INTERRUPTED;
+	if (r < 0) {
 		close(conn);
 		conn = -1;
-		if ((fd = connection()) < 0 || (r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len)) < 0)
+		if ((fd = connection()) < 0 || (r = call_on(fd, MACHD_RECV, args, 16, NULL, 0, buf, MACHD_MAX_WIRE, &len, 1)) < 0) {
+			if (fd >= 0 && errno == EINTR)
+				return MACHD_RCV_INTERRUPTED;
 			broker_gone();
+		}
 	}
 	if (r == MACHD_RCV_TOO_LARGE) {
 		if (large && max >= sizeof(struct header))
@@ -370,6 +441,9 @@ int machc_recv(uint32_t name, void *out, uint32_t max, int32_t timeout_ms, uint3
 	if (r != 0)
 		return r < 0 ? MACHD_RCV_INVALID_NAME : r;
 	struct machd_wire *w = (struct machd_wire *)buf;
+	if (len < sizeof(*w) || w->msg_size > max || w->trailer_size > max - w->msg_size || w->msg_size > len - sizeof(*w) || w->ool_size > len - sizeof(*w) - w->msg_size ||
+	    w->trailer_size > len - sizeof(*w) - w->msg_size - w->ool_size || !machd_msg_fits(w->msg, w->msg_size, w->ool_size))
+		return MACHD_RCV_INVALID_NAME;
 	uint8_t *ool = w->msg + w->msg_size;
 	memcpy(out, w->msg, w->msg_size);
 	struct header *h = (struct header *)out;
@@ -521,7 +595,7 @@ int machc_set_members(uint32_t set, uint32_t *names, int max)
 	int fd = connection();
 	uint32_t len = 0;
 
-	if (fd < 0 || call_on(fd, MACHD_SET_MEMBERS, &set, 4, NULL, 0, names, (uint32_t)max * 4, &len) != 0)
+	if (fd < 0 || call_on(fd, MACHD_SET_MEMBERS, &set, 4, NULL, 0, names, (uint32_t)max * 4, &len, 0) != 0)
 		return -1;
 	return (int)(len / 4);
 }
@@ -532,7 +606,7 @@ int machc_list_pids(uint32_t *pairs, int max)
 	int fd = connection();
 	uint32_t len = 0;
 
-	if (fd < 0 || call_on(fd, MACHD_LIST_PIDS, NULL, 0, NULL, 0, pairs, (uint32_t)max * 8, &len) != 0)
+	if (fd < 0 || call_on(fd, MACHD_LIST_PIDS, NULL, 0, NULL, 0, pairs, (uint32_t)max * 8, &len, 0) != 0)
 		return -1;
 	return (int)(len / 8);
 }
@@ -544,6 +618,19 @@ int machc_type(uint32_t name, uint32_t *rights)
 }
 
 // the broker's number for the port a name stands for, equal in every task that holds a right to it
+// the broker's process id, which names the files behind its memory entries; 0 when it cannot be told
+uint32_t machc_broker_pid(void)
+{
+	static uint32_t pid;
+	struct ucred uc;
+	socklen_t n = sizeof(uc);
+	int fd;
+
+	if (!pid && (fd = connection()) >= 0 && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &n) == 0)
+		pid = (uint32_t)uc.pid;
+	return pid;
+}
+
 int machc_port_id(uint32_t name, uint32_t *id)
 {
 	return simple(MACHD_PORT_ID, &name, 1, id);
@@ -618,7 +705,7 @@ int machc_get_registered(uint32_t names[3])
 
 	if (fd < 0)
 		return MACHD_KERN_RESOURCE_SHORTAGE;
-	r = call_on(fd, MACHD_GET_REGISTERED, NULL, 0, NULL, 0, names, 12, &len);
+	r = call_on(fd, MACHD_GET_REGISTERED, NULL, 0, NULL, 0, names, 12, &len, 0);
 	return r < 0 ? MACHD_KERN_RESOURCE_SHORTAGE : r;
 }
 

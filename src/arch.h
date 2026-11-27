@@ -76,7 +76,7 @@ static inline void arch_set_carry(ucontext_t *uc, int on)
 void arch_lower_range(void *addr, size_t len, int is_file, int fd, uint64_t fileoff);
 void arch_lower_file_buffer(uint8_t *buf, size_t len);
 int pdlinux_lowered_file(int srcfd);
-void arch_lower_image(uint64_t slide, const uint8_t *macho);
+void arch_lower_image(uint64_t slide, const uint8_t *macho, size_t len);
 void pdlinux_trap_entry(ucontext_t *uc);
 int arch_trap_syscall(int sig, siginfo_t *si, ucontext_t *uc, void (*dispatch)(ucontext_t *));
 int arch_emulate_ill(ucontext_t *uc);

@@ -9,7 +9,7 @@
 , targetTriple ? "x86_64-apple-darwin20.4"
 }:
 
-# pdlinux Mach tests, run under pdlinux: memory entries and port notifications, and on arm64 the
+# pdlinux Mach tests, run under pdlinux: memory entries, port notifications and edge cases, and on arm64 the
 # loader, signal, page and thread checks as well
 let
   arm64 = lib.hasPrefix "arm64" targetTriple;
@@ -17,7 +17,7 @@ let
   statics = lib.optionals arm64 [ "hello_a64" "hello_jit_a64" "hello_page_a64" ];
   # the arm64e one has pointer authentication instructions of its own
   staticsE = lib.optionals arm64 [ "hello_pac_a64" ];
-  dynamics = [ "memobj_test" "notifytest" ] ++ lib.optionals arm64 [
+  dynamics = [ "memobj_test" "notifytest" "ipcedge" "syscalledge" ] ++ lib.optionals arm64 [
     "hello_dyld" "hello_threads" "hello_cond" "hello_dispatch" "hello_timer" "hello_ipc"
     "hello_pthread_exit" "hello_ucontext" "condstress"
   ];

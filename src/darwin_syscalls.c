@@ -359,21 +359,11 @@ static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, co
 }
 
 // poll(fds, nfds, timeout in ms): the host's poll, with the kqueue descriptors answered here in short slices
-static long darwin_poll(struct pollfd *fds, unsigned long nfds, int timeout)
+static long poll_sliced(struct pollfd *fds, unsigned long nfds, int timeout, struct pollfd *real)
 {
-	int kqs = 0;
-
-	if (nfds > 256)
-		return -EINVAL;
-	for (unsigned long i = 0; i < nfds; i++)
-		if (fds[i].fd >= 0 && darwin_kqueue_ready(fds[i].fd) >= 0)
-			kqs = 1;
-	if (!kqs)
-		return raw(SYS_poll, (long)fds, (long)nfds, timeout, 0, 0, 0);
 	struct timespec start;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	for (;;) {
-		struct pollfd real[256];
 		long n = 0;
 		for (unsigned long i = 0; i < nfds; i++) {
 			real[i] = fds[i];
@@ -404,6 +394,25 @@ static long darwin_poll(struct pollfd *fds, unsigned long nfds, int timeout)
 				return 0;
 		}
 	}
+}
+
+static long darwin_poll(struct pollfd *fds, unsigned long nfds, int timeout)
+{
+	int kqs = 0;
+
+	for (unsigned long i = 0; i < nfds; i++)
+		if (fds[i].fd >= 0 && darwin_kqueue_ready(fds[i].fd) >= 0) {
+			kqs = 1;
+			break;
+		}
+	if (!kqs)
+		return raw(SYS_poll, (long)fds, (long)nfds, timeout, 0, 0, 0);
+	struct pollfd *real = malloc(nfds * sizeof(*real));
+	if (!real)
+		return -ENOMEM;
+	long r = poll_sliced(fds, nfds, timeout, real);
+	free(real);
+	return r;
 }
 
 // gethostuuid: the host's machine id as 16 bytes, a fixed one without /etc/machine-id
@@ -587,13 +596,43 @@ static long darwin_posix_spawn(int *pidp, const char *path, const void *desc, ch
 		return darwin_execve(path, argv, envp);
 	}
 	spawn_ports(pa, pa_size, 0);
+	// the child reports a failed exec through a close-on-exec pipe: nothing comes if the exec worked
+	int ep[2] = { -1, -1 };
+	if (pipe2(ep, O_CLOEXEC) == 0)
+		for (int k = 0; k < 2; k++) {
+			// out of the way of the descriptors the file actions name
+			int hi = (int)raw(SYS_fcntl, ep[k], F_DUPFD_CLOEXEC, 512, 0, 0, 0);
+			if (hi >= 0) {
+				raw(SYS_close, ep[k], 0, 0, 0, 0, 0);
+				ep[k] = hi;
+			}
+		}
 	long pid = darwin_fork();
-	if (pid < 0)
+	if (pid < 0) {
+		raw(SYS_close, ep[0], 0, 0, 0, 0, 0);
+		raw(SYS_close, ep[1], 0, 0, 0, 0, 0);
 		return pid;
+	}
 	if (pid == 0) {
 		spawn_apply(attr, fa, fa_size);
-		darwin_execve(path, argv, envp);
+		int err = (int)-darwin_execve(path, argv, envp);
+		if (ep[1] >= 0)
+			raw(SYS_write, ep[1], (long)&err, sizeof(err), 0, 0, 0);
 		raw(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+	}
+	raw(SYS_close, ep[1], 0, 0, 0, 0, 0);
+	if (ep[0] >= 0) {
+		int err = 0;
+		long got;
+
+		while ((got = raw(SYS_read, ep[0], (long)&err, sizeof(err), 0, 0, 0)) == -EINTR)
+			;
+		raw(SYS_close, ep[0], 0, 0, 0, 0, 0);
+		if (got == (long)sizeof(err) && err > 0) {
+			// the child never became the program: reap it and report why
+			raw(SYS_wait4, pid, 0, 0, 0, 0, 0);
+			return -err;
+		}
 	}
 	if (pidp)
 		*pidp = (int)pid_out(pid);

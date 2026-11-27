@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "machc.h"
+#include "machd.h"
 #include "memobj.h"
 #include "vmmap.h"
 
@@ -27,9 +28,14 @@
 #define KERN_RESOURCE_SHORTAGE 6
 #define VM_FLAGS_ANYWHERE 1
 
-static void entry_path(char *path, size_t size, uint32_t port)
+static int entry_path(char *path, size_t size, uint32_t port)
 {
-	snprintf(path, size, "/dev/shm/pdlinux.%u.me%u", (unsigned)getuid(), port);
+	uint32_t broker = machc_broker_pid();
+
+	if (!broker)
+		return -1;
+	machd_entry_path(path, size, broker, port);
+	return 0;
 }
 
 int memobj_create(uint64_t size, uint32_t *name)
@@ -46,7 +52,10 @@ int memobj_create(uint64_t size, uint32_t *name)
 		machc_destruct(n, 1);
 		return kr;
 	}
-	entry_path(path, sizeof(path), id);
+	if (entry_path(path, sizeof(path), id) != 0) {
+		machc_destruct(n, 1);
+		return KERN_RESOURCE_SHORTAGE;
+	}
 	unlink(path);
 	fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
@@ -145,7 +154,8 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 	} else {
 		if (machc_port_id(name, &id) != 0)
 			return KERN_INVALID_ARGUMENT;
-		entry_path(path, sizeof(path), id);
+		if (entry_path(path, sizeof(path), id) != 0)
+			return KERN_INVALID_ARGUMENT;
 		// a GPU entry has no file, its pages are the dma-buf the broker keeps
 		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0)
 			return KERN_INVALID_ARGUMENT;
