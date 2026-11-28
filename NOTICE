@@ -1,0 +1,23 @@
+pdlinux
+=======
+
+Copyright (c) 2026 The PureDarwin Project and its contributors.
+
+pdlinux was split out of PureDarwin (https://github.com/PureDarwin/PureDarwin),
+with its history. The loader, machd, the desktop scripts, the tests and the
+Nix files here were written for PureDarwin and carry its notice and licence
+(MPL-2.0 OR BSD-2-Clause). The licence of any single file is the one stated in
+that file.
+
+What pdlinux runs comes from PureDarwin, a pinned flake input, and keeps the
+licences and credits listed in PureDarwin's own NOTICE. Among them:
+
+- NeoDarwin: dyld, through its dyld4linux, which PureDarwin carries in
+  src/Libraries/dyld and which pdlinux loads into every program it starts.
+  Its Apple base is closest to dyld-852.2.
+- Apple's open source Darwin releases (APSL-2.0 and others, per file), which
+  the PureDarwin frameworks and userland build on.
+
+The TextMate runner fetches the official TextMate 2.0.23 release
+(https://github.com/textmate/textmate, GPL-3.0) at build time and runs it as
+it is. No TextMate code is part of this repository.
