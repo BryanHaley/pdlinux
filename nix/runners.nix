@@ -1,6 +1,6 @@
 # runners.nix - desktop, app and test runners for a Linux host
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
-{ pkgs, pdlinux, tests, systemTree }:
+{ pkgs, lib, pd, pdlinux, tests, systemTree, arm64 }:
 
 let
   # picks the display: the session's own Wayland compositor when there is one, else the X display's own window
@@ -65,8 +65,87 @@ let
     for a in ${systemTree}/Applications/*; do ln -s "$a" "$out/Applications/$(basename "$a")"; done
     ln -s ${textmate-app}/TextMate.app $out/Applications/TextMate.app
   '';
+  # a Mach-O program run under pdlinux on the system tree with an empty environment, in the run directory
+  guest = root: extra: ''
+    timeout 120 env -i PATH=/usr/bin:/bin HOME=/var/root TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=${root} ${extra} \
+      XDG_RUNTIME_DIR="$run" PDLINUX_STATE="$run/state" ${pdlinux}/bin/pdlinux'';
+
+  # a desktop with nothing more started, for the arm64 runners
+  desktop = pkgs.writeShellApplication {
+    name = "pdlinux-desktop";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.sway ];
+    text = desktopEnv systemTree + ''
+      export PDLINUX_LOG=$run/pdlinux.log PD_APP_LOG_DIR=$run
+      trap 'bash $desktop stop' EXIT
+      trap 'exit 0' INT TERM
+      bash "$desktop" start "$root"
+      echo "the desktop is running, Ctrl-C ends it"
+      sleep infinity & wait
+    '';
+  };
+
+  # the Vulkan clear and readback check, a Darwin program for the GPU runner
+  vkclear = pkgs.runCommand "pdlinux-vkclear" { } ''
+    SDK="${pd.appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    mkdir -p $out/usr/local/bin
+    ${pd.darwinCrossToolchain}/bin/x86_64-apple-darwin20.4-clang \
+      -isysroot "$SDK" -mmacosx-version-min=26.5 -O2 -Wall \
+      -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
+      -I${pd.libSystem}/usr/include -I${pkgs.vulkan-headers}/include \
+      -fuse-ld=${pd.nativeLd}/bin/ld -nostdlib \
+      -L${pd.libSystem}/usr/lib -L${pd.vulkanLoaderNox}/usr/lib \
+      -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${pd.libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-platform_version,macos,26.5,26.5 \
+      ${../tests/vkclear.c} -lvulkan -lSystem -o $out/usr/local/bin/vkclear
+  '';
+  gpuTree = pkgs.symlinkJoin { name = "pdlinux-gpu-tree"; paths = [ vkclear systemTree ]; };
+
+  swiftTree = pkgs.symlinkJoin {
+    name = "pdlinux-swift-test-tree";
+    paths = [ pd.swiftTests pd.swiftSupplemental pd.swiftFoundation pd.swiftFoundationOverlay pd.swiftFrameworks pd.tzdata systemTree ];
+  };
 in
 {
+  inherit desktop;
+
+
+  # a PureDarwin shell in the caller's terminal with the desktop behind it: nix run .#runners.shell
+  shell = pkgs.writeShellApplication {
+    name = "pdlinux-shell";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.sway ];
+    # on x86_64 with TextMate among the applications
+    text = desktopEnv (if arm64 then systemTree else shellTree) + ''
+      export PDLINUX_LOG=$run/pdlinux.log PD_APP_LOG_DIR=$run
+    '' + lib.optionalString (!arm64) (textmatePrefs true) + ''
+      trap 'bash $desktop stop' EXIT
+      trap : INT
+      bash "$desktop" start "$root"
+      PWD=$(pwd) bash "$desktop" shell
+    '';
+  };
+
+  # the Mach tests, each a Mach-O program run under pdlinux: nix run .#runners.tests
+  tests = pkgs.writeShellApplication {
+    name = "pdlinux-tests";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-tests-$(id -u)}
+      mkdir -p "$run"
+      failed=0
+      for t in ${tests}/usr/local/bin/*; do
+        out=$(${guest systemTree ""} "$t" 2>&1) && rc=0 || rc=$?
+        echo "$(basename "$t") rc=$rc $(echo "$out" | tail -1 | cut -c1-90)"
+        # hello_dyld returns 3 on purpose, to check an exit status passes through
+        want=0
+        [ "$(basename "$t")" != hello_dyld ] || want=3
+        [ "$rc" = "$want" ] || failed=1
+      done
+      exit $failed
+    '';
+  };
+}
+// lib.optionalAttrs (!arm64) {
+  # TextMate is an x86_64 app
   inherit textmate-app;
 
   # a macOS app on a Linux desktop: nix run .#runners.textmate
@@ -86,37 +165,43 @@ in
     '';
   };
 
-  # a PureDarwin shell in the caller's terminal with the desktop behind it: nix run .#runners.shell
-  shell = pkgs.writeShellApplication {
-    name = "pdlinux-shell";
-    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.sway ];
-    text = desktopEnv shellTree + ''
-      export PDLINUX_LOG=$run/pdlinux.log PD_APP_LOG_DIR=$run
-    '' + textmatePrefs true + ''
-      trap 'bash $desktop stop' EXIT
-      trap : INT
-      bash "$desktop" start "$root"
-      PWD=$(pwd) bash "$desktop" shell
+  # the host GPU under pdlinux: vulkaninfo, eglinfo and a Vulkan clear check through the host's render node
+  gpu = pkgs.writeShellApplication {
+    name = "pdlinux-gpu";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-gpu-$(id -u)}
+      mkdir -p "$run"
+      if ! ls /dev/dri/renderD* > /dev/null 2>&1; then echo "no render node in /dev/dri"; exit 1; fi
+      for cmd in "${gpuTree}/usr/bin/vulkaninfo --summary" "${gpuTree}/usr/bin/eglinfo -B" "${vkclear}/usr/local/bin/vkclear"; do
+        echo "== $cmd"
+        # shellcheck disable=SC2086
+        ${guest gpuTree ""} $cmd 2>&1 | grep -v '^WARNING\|^VK_' || true
+      done
     '';
   };
 
-  # the Mach tests, each a Mach-O program run under pdlinux: nix run .#runners.tests
-  tests = pkgs.writeShellApplication {
-    name = "pdlinux-tests";
-    runtimeInputs = [ pkgs.coreutils ];
+  # the Swift smoke programs on the tree with the Swift modules
+  swift = pkgs.writeShellApplication {
+    name = "pdlinux-swift-tests";
+    runtimeInputs = [ pkgs.coreutils pkgs.sway ];
     text = ''
-      root=${systemTree}
-      run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-tests-$(id -u)}
-      mkdir -p "$run"
+      run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-swift-$(id -u)}
+      mkdir -p "$run" "$run/state/var/db/timezone"
+      # CoreFoundation reads the tz database from /var/db/timezone, which pdlinux keeps in the state directory
+      ln -sfn ${pd.tzdata}/var/db/timezone/zoneinfo "$run/state/var/db/timezone/zoneinfo"
       failed=0
-      for t in ${tests}/usr/local/bin/*; do
-        out=$(timeout 120 env -i PATH=/usr/bin:/bin HOME=/var/root TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$root \
-          XDG_RUNTIME_DIR="$run" PDLINUX_STATE="$run/state" ${pdlinux}/bin/pdlinux "$t" 2>&1) && rc=0 || rc=$?
-        echo "$(basename "$t") rc=$rc $(echo "$out" | tail -1 | cut -c1-90)"
-        # hello_dyld returns 3 on purpose, to check an exit status passes through
-        want=0
-        [ "$(basename "$t")" != hello_dyld ] || want=3
-        [ "$rc" = "$want" ] || failed=1
+      # a private headless compositor for the AppKit program, in the run directory, never the user's display
+      rm -f "$run"/wayland-1 "$run"/wayland-1.lock
+      XDG_RUNTIME_DIR="$run" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /dev/null > "$run/sway.log" 2>&1 &
+      sway_pid=$!
+      trap 'kill $sway_pid 2> /dev/null || true' EXIT
+      for _ in $(seq 50); do [ -S "$run/wayland-1" ] && break; sleep 0.2; done
+      for t in ${pd.swiftTests}/usr/local/bin/*; do
+        echo "== $(basename "$t")"
+        out=$(${guest swiftTree "WAYLAND_DISPLAY=wayland-1"} "$t" 2>&1) || failed=1
+        echo "$out"
+        case $out in *DONE*) ;; *) failed=1 ;; esac
       done
       exit $failed
     '';

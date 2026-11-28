@@ -18,18 +18,19 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           pdOut = puredarwin.legacyPackages.${system};
-          pd = pdOut.pd.x86_64;
-          # the PureDarwin system tree the desktop runs on: a userland-only tree once PureDarwin exports one,
-          # until then the Wayland image's tree
-          systemTree = pd.pdlinux-system-tree or puredarwin.packages.${system}.image-wayland.systemTree;
+          # the guest's architecture is the host's: x86_64 Mach-O on an x86_64 host, arm64 on an arm64 one
+          arm64 = pkgs.stdenv.hostPlatform.isAarch64;
+          pd = if arm64 then pdOut.pd.arm64 else pdOut.pd.x86_64;
+          # the userland-only PureDarwin tree the desktop runs on
+          systemTree = pd.pdlinux-system-tree;
           pdlinux = pkgs.callPackage ./nix/pdlinux.nix { src = ./src; };
-          tests = pkgs.callPackage ./nix/tests.nix {
+          tests = pkgs.callPackage ./nix/tests.nix ({
             src = ./tests;
             inherit (pd) darwinCrossToolchain nativeLd appleSdk libSystem corefoundation;
-          };
-          runners = import ./nix/runners.nix { inherit pkgs pdlinux tests systemTree; };
+          } // lib.optionalAttrs arm64 { inherit (pd) targetTriple; });
+          runners = import ./nix/runners.nix { inherit pkgs lib pd pdlinux tests systemTree arm64; };
         in {
-          packages = { default = pdlinux; inherit pdlinux tests; inherit (runners) textmate-app; };
+          packages = { default = pdlinux; inherit pdlinux tests; } // lib.optionalAttrs (runners ? textmate-app) { inherit (runners) textmate-app; };
           runners = removeAttrs runners [ "textmate-app" ];
         };
       all = lib.genAttrs systems perSystem;

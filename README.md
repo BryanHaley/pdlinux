@@ -29,6 +29,11 @@ Later this will also work with a private mirror's URL in place of the path.
     nix run --override-input puredarwin path:/path/to/PureDarwin .#runners.shell
     nix run --override-input puredarwin path:/path/to/PureDarwin .#runners.tests
 
+The x86_64 runners also include `gpu` (vulkaninfo, eglinfo and a Vulkan clear
+check through the host's render node) and `swift` (PureDarwin's Swift smoke
+programs). On an arm64 host the guest is arm64 too, and the runners are
+`desktop`, `shell` and `tests`.
+
 The runners use your Wayland session if there is one, otherwise your X
 display, and fall back to a headless sway of their own. Set `PD_RUN` to pick
 the directory that holds the desktop's sockets, logs and guest state.
