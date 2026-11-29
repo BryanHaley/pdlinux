@@ -68,6 +68,10 @@ The image is built as a stream, so it never lands in the Nix store as a tarball:
     docker run pdlinux /bin/sw_vers
     docker run -v ~/macos-bin:/mac:ro pdlinux /mac/ls -la /
 
+`docker-image-cli` builds `pdlinux:cli`, the same thing without the GUI
+frameworks and the desktop, at about two thirds of the size. `pdlinux-bundle-cli`
+is its counterpart for `nix profile install`.
+
 The entrypoint is `pdlinux-run` and the default command is a login zsh. It runs
 under Docker's default seccomp profile with no extra flags, and as a non-root
 `--user` or with `--read-only --tmpfs /tmp`. Mach memory entries live in

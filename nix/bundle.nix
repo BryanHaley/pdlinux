@@ -1,6 +1,6 @@
 # bundle.nix - pdlinux as an end-user install and as an OCI image
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
-{ pkgs, lib, pdlinux, systemTree }:
+{ pkgs, lib, pdlinux, systemTree, suffix ? "", tag ? "latest" }:
 
 let
   # pdlinux-run [program [args]]: a Mach-O program on the system tree, zsh when none is given. A bare name is
@@ -43,16 +43,16 @@ let
 in
 rec {
   bundle = pkgs.symlinkJoin {
-    name = "pdlinux-bundle";
+    name = "pdlinux-bundle${suffix}";
     paths = [ pdlinux run shell ];
     postBuild = "ln -s ${systemTree} $out/share/pdlinux/root";
     meta.mainProgram = "pdlinux-shell";
   };
 
-  # docker run -it pdlinux, or docker run pdlinux /usr/bin/sw_vers
+  # docker run -it pdlinux, or docker run pdlinux /bin/sw_vers
   docker-image = pkgs.dockerTools.streamLayeredImage {
     name = "pdlinux";
-    tag = "latest";
+    inherit tag;
     contents = [ bundle ];
     extraCommands = "mkdir -p tmp root && chmod 1777 tmp";
     config = {

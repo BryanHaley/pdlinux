@@ -28,9 +28,12 @@
             inherit (pd) darwinCrossToolchain nativeLd appleSdk libSystem corefoundation;
           } // lib.optionalAttrs arm64 { inherit (pd) targetTriple; });
           bundle = import ./nix/bundle.nix { inherit pkgs lib pdlinux systemTree; };
+          # the same without the GUI stack, for command-line use
+          bundleCli = import ./nix/bundle.nix { inherit pkgs lib pdlinux; systemTree = pd.pdlinux-system-tree-cli; suffix = "-cli"; tag = "cli"; };
           runners = import ./nix/runners.nix { inherit pkgs lib pd pdlinux tests systemTree arm64; };
         in {
-          packages = { default = pdlinux; inherit pdlinux tests; pdlinux-bundle = bundle.bundle; inherit (bundle) docker-image; } // lib.optionalAttrs (runners ? textmate-app) { inherit (runners) textmate-app; };
+          packages = { default = pdlinux; inherit pdlinux tests; pdlinux-bundle = bundle.bundle; inherit (bundle) docker-image;
+            pdlinux-bundle-cli = bundleCli.bundle; docker-image-cli = bundleCli.docker-image; } // lib.optionalAttrs (runners ? textmate-app) { inherit (runners) textmate-app; };
           runners = removeAttrs runners [ "textmate-app" ];
         };
       all = lib.genAttrs systems perSystem;
