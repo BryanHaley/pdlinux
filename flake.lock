@@ -139,11 +139,11 @@
         "xnu-loader": "xnu-loader"
       },
       "locked": {
-        "lastModified": 1795945083,
-        "narHash": "sha256-fNC6N5l2twSxo6KXTK/06Qe5YARjznwp7TPwETaDCxA=",
+        "lastModified": 1795952474,
+        "narHash": "sha256-HpcbnFI1MUK3hWryv02ByRJoHrBx0bCHFUSYzTqUM3c=",
         "ref": "main",
-        "rev": "b3cbddcbbacf7c276f2ef75085f4558a411f0ca0",
-        "revCount": 1724,
+        "rev": "65fe55e5244d9b601e88650d20449028a9061714",
+        "revCount": 1730,
         "submodules": true,
         "type": "git",
         "url": "ssh://git@github.com/PureDarwin/PureDarwin-staging"
