@@ -14,6 +14,9 @@
 
 #include "attrlist.h"
 
+long uid_out(long uid);
+long gid_out(long gid);
+
 // the attribute list the caller passes: a bitmap for each group
 struct attrlist {
 	uint16_t bitmapcount, reserved;
@@ -159,9 +162,9 @@ static size_t pack(const struct attrlist *al, const struct stat *st, const char 
 			w += 4;
 		}
 	if (ret & CMN_OWNERID)
-		*w++ = st->st_uid;
+		*w++ = (uint32_t)uid_out(st->st_uid);
 	if (ret & CMN_GRPID)
-		*w++ = st->st_gid;
+		*w++ = (uint32_t)gid_out(st->st_gid);
 	if (ret & CMN_ACCESSMASK)
 		*w++ = st->st_mode;
 	if (ret & CMN_FLAGS)

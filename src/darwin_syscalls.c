@@ -1777,7 +1777,8 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 	case 4: return raw(SYS_fcntl, fd, F_SETFL, linux_open_flags(arg), 0, 0, 0);
 	case 67: return raw(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg, 0, 0, 0);
 	case 0x5044: return pdlinux_same_file((int)fd, (int)arg); // F_PD_SAMEFILE, mesa's two-fd check
-	case 7: case 8: case 9: { // F_GETLK, F_SETLK, F_SETLKW: Darwin's struct flock orders its fields and lock types otherwise
+	case 7: case 8: case 9: // F_GETLK, F_SETLK, F_SETLKW: Darwin's struct flock orders its fields and lock types otherwise
+	case 90: case 91: case 92: { // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK: the same structure, locks of the open file
 		struct darwin_flock {
 			int64_t start, len;
 			int32_t pid;
@@ -1785,8 +1786,11 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 		} *d = (struct darwin_flock *)arg;
 		struct flock l = { .l_type = d->type == 1 ? F_RDLCK : d->type == 3 ? F_WRLCK : F_UNLCK,
 		                   .l_whence = d->whence, .l_start = d->start, .l_len = d->len, .l_pid = d->pid };
-		long r = raw(SYS_fcntl, fd, cmd == 7 ? F_GETLK : cmd == 8 ? F_SETLK : F_SETLKW, (long)&l, 0, 0, 0);
-		if (r == 0 && cmd == 7) {
+		int lcmd = cmd == 7 ? F_GETLK : cmd == 8 ? F_SETLK : cmd == 9 ? F_SETLKW : cmd == 90 ? F_OFD_SETLK : cmd == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
+		if (cmd >= 90)
+			l.l_pid = 0;
+		long r = raw(SYS_fcntl, fd, lcmd, (long)&l, 0, 0, 0);
+		if (r == 0 && (cmd == 7 || cmd == 92)) {
 			d->type = l.l_type == F_RDLCK ? 1 : l.l_type == F_WRLCK ? 3 : 2;
 			d->whence = l.l_whence, d->start = l.l_start, d->len = l.l_len, d->pid = l.l_pid;
 		}
@@ -1811,6 +1815,9 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 			((uint64_t *)arg)[0] = (uint64_t)((void **)arg)[1];
 		return 0;
 	case 48: case 59: case 61: case 98: case 99:
+	case 95: // F_SETCONFINED: descriptors are not confined to the process here
+		return 0;
+	case 96: // F_GETCONFINED
 		return 0;
 	default:
 		pd_log("pdlinux: fcntl command %ld not emulated yet\n", cmd);
@@ -2087,6 +2094,19 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return stat_into(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), number == 340 ? AT_SYMLINK_NOFOLLOW : 0,
 		                 (struct darwin_stat64 *)a[1]);
 	case 339: return stat_into((int)a[0], "", AT_EMPTY_PATH, (struct darwin_stat64 *)a[1]);
+	case 341: case 342: case 343: { // the _extended forms: no file carries an ACL here, so the security size is 0
+		long r;
+		if (number == 343)
+			r = stat_into((int)a[0], "", AT_EMPTY_PATH, (struct darwin_stat64 *)a[1]);
+		else {
+			rooted_nofollow = number == 342;
+			r = stat_into(AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), number == 342 ? AT_SYMLINK_NOFOLLOW : 0,
+			              (struct darwin_stat64 *)a[1]);
+		}
+		if (r == 0 && a[3])
+			*(uint64_t *)a[3] = 0;
+		return r;
+	}
 	case 470: { // fstatat64, Darwin AT_SYMLINK_NOFOLLOW is 0x20
 		long afd;
 		rooted_nofollow = (a[3] & 0x20) != 0;
@@ -2558,6 +2578,10 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		return KERN_SUCCESS;
 	}
 	case 12: return pd_munmap((void *)a[1], a[2]) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_deallocate
+	case 11: // vm_purgable_control(task, addr, control, &state): memory is never purged, it stays nonvolatile
+		if (a[3])
+			*(int *)a[3] = 0; // VM_PURGABLE_NONVOLATILE
+		return KERN_SUCCESS;
 	case 14: return pd_mprotect((void *)a[1], a[2], a[4] & 7) == 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT; // vm_protect
 	case 3: { // mach_absolute_time, read by the stub when the commpage has no user timebase
 		struct timespec ts;
