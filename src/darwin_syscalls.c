@@ -2031,6 +2031,17 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 228: return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 461: return darwin_getattrlistbulk((int)a[0], (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
+	// the guarded descriptor calls: the guard is not checked, the call is the plain one
+	case 441: return raw(SYS_openat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), linux_open_flags(a[3]), a[4], 0, 0);
+	case 484: return raw(SYS_openat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), linux_open_flags(a[3]), a[6], 0, 0);
+	case 442: return raw(SYS_close, a[0], 0, 0, 0, 0, 0);
+	case 443: return darwin_kqueue();
+	case 444: return 0; // change_fdguard_np
+	case 485: return raw(SYS_write, a[0], a[2], a[3], 0, 0, 0);
+	case 486: return raw(SYS_pwrite64, a[0], a[2], a[3], a[4], 0, 0);
+	case 487: return raw(SYS_writev, a[0], a[2], a[3], 0, 0, 0);
+	case 440: return -EPERM; // memorystatus_control: no memory pressure controls here
+	case 538: case 539: return -EPERM; // task_inspect_for_pid, task_read_for_pid: no other task ports yet
 	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
 	case 95: case 408: return raw(SYS_fsync, a[0], 0, 0, 0, 0, 0);
 	case 138: case 139: { // utimes, futimes: Darwin's timeval is a long and an int, with the int's upper half unset

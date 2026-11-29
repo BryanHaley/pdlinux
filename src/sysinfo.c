@@ -7,6 +7,7 @@
 #include <net/if.h>
 #include <netpacket/packet.h>
 #include <sys/socket.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,6 +68,8 @@ static int lookup(const char *name, struct value *v)
 		*v = (struct value){ I32, NULL, 199506 };
 	else if (!strcmp(name, "kern.version"))
 		*v = (struct value){ STR, "Darwin Kernel Version 25.5.0: pdlinux on Linux", 0 };
+	else if (!strcmp(name, "kern.argmax"))
+		*v = (struct value){ I32, NULL, 1024 * 1024 };
 	else if (!strcmp(name, "kern.osversion"))
 		*v = (struct value){ STR, "25F74", 0 };
 	else if (!strcmp(name, "kern.hostname")) {
@@ -322,12 +325,15 @@ static int iflist_reader(void)
 	return 0;
 }
 
+static long kern_proc(const int *mib, unsigned count, void *oldp, size_t *oldlenp);
+static long kern_procargs2(int dpid, void *oldp, size_t *oldlenp);
+
 long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp)
 {
 	static const struct { int a, b; const char *name; } table[] = {
 		{ CTL_KERN, KERN_OSTYPE, "kern.ostype" }, { CTL_KERN, KERN_OSRELEASE, "kern.osrelease" },
 		{ CTL_KERN, KERN_OSREV, "kern.osrevision" }, { CTL_KERN, KERN_VERSION, "kern.version" },
-		{ CTL_KERN, KERN_HOSTNAME, "kern.hostname" }, { CTL_KERN, KERN_OSVERSION, "kern.osversion" },
+		{ CTL_KERN, KERN_HOSTNAME, "kern.hostname" }, { CTL_KERN, KERN_OSVERSION, "kern.osversion" }, { CTL_KERN, 8, "kern.argmax" },
 		{ CTL_HW, HW_MACHINE, "hw.machine" }, { CTL_HW, HW_MODEL, "hw.model" }, { CTL_HW, HW_NCPU, "hw.ncpu" },
 		{ CTL_HW, HW_PAGESIZE, "hw.pagesize" }, { CTL_HW, HW_MEMSIZE, "hw.memsize" },
 		{ CTL_HW, HW_AVAILCPU, "hw.availcpu" },
@@ -341,6 +347,10 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 		return net_iflist(oldp, oldlenp);
 	if (count == 2 && mib[0] == CTL_KERN && mib[1] == 21 && newp == NULL)
 		return boottime_out(oldp, oldlenp);
+	if (count >= 3 && mib[0] == CTL_KERN && mib[1] == 14 && newp == NULL && oldlenp) // KERN_PROC
+		return kern_proc(mib, count, oldp, oldlenp);
+	if (count == 3 && mib[0] == CTL_KERN && mib[1] == 49 && newp == NULL && oldlenp) // KERN_PROCARGS2
+		return kern_procargs2(mib[2], oldp, oldlenp);
 	if (count != 2 || newp != NULL)
 		return count == 2 ? -EPERM : -ENOENT;
 	for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
@@ -652,6 +662,241 @@ static void fill_taskinfo(long pid, const struct proc_stat *p, uint8_t *b)
 	w[9] = (int32_t)p->threads;
 	w[10] = p->state == 'R' ? 1 : 0;
 	w[11] = 31;
+}
+
+// sysctl kern.proc: struct kinfo_proc, 648 bytes on 64-bit Darwin, an extern_proc then an eproc
+struct darwin_kinfo_proc {
+	uint64_t p_starttime_sec, p_starttime_usec, p_vmspace, p_sigacts;
+	int32_t p_flag;
+	char p_stat, pad0[3];
+	int32_t p_pid, p_oppid, p_dupfd, pad1;
+	uint64_t user_stack, exit_thread;
+	int32_t p_debugger, sigwait;
+	uint32_t p_estcpu;
+	int32_t p_cpticks;
+	uint32_t p_pctcpu, pad2;
+	uint64_t p_wchan, p_wmesg;
+	uint32_t p_swtime, p_slptime;
+	uint64_t p_realtimer[4], p_rtime[2], p_uticks, p_sticks, p_iticks;
+	int32_t p_traceflag, pad3;
+	uint64_t p_tracep;
+	int32_t p_siglist, pad4;
+	uint64_t p_textvp;
+	int32_t p_holdcnt;
+	uint32_t p_sigmask, p_sigignore, p_sigcatch;
+	uint8_t p_priority, p_usrpri;
+	char p_nice, p_comm[17], pad5[4];
+	uint64_t p_pgrp, p_addr;
+	uint16_t p_xstat, p_acflag;
+	uint32_t pad6;
+	uint64_t p_ru;
+	// eproc
+	uint64_t e_paddr, e_sess;
+	char pc_lock[72];
+	uint64_t pc_ucred;
+	uint32_t p_ruid, p_svuid, p_rgid, p_svgid;
+	int32_t p_refcnt, pad7;
+	int32_t cr_ref;
+	uint32_t cr_uid;
+	int16_t cr_ngroups, pad8;
+	uint32_t cr_groups[16];
+	uint32_t pad9;
+	uint8_t e_vm[64];
+	int32_t e_ppid, e_pgid;
+	int16_t e_jobc, pad10;
+	int32_t e_tdev, e_tpgid, pad11;
+	uint64_t e_tsess;
+	char e_wmesg[8];
+	int32_t e_xsize;
+	int16_t e_xrssize, e_xccount, e_xswrss, pad12;
+	int32_t e_flag;
+	char e_login[12];
+	int32_t e_spare[4];
+	uint32_t pad13;
+};
+_Static_assert(sizeof(struct darwin_kinfo_proc) == 648, "kinfo_proc is 648 bytes");
+_Static_assert(offsetof(struct darwin_kinfo_proc, p_comm) == 243, "p_comm at 243");
+_Static_assert(offsetof(struct darwin_kinfo_proc, e_paddr) == 296, "eproc at 296");
+_Static_assert(offsetof(struct darwin_kinfo_proc, e_ppid) == 560, "e_ppid at 560");
+
+static uint64_t start_seconds(const struct proc_stat *p)
+{
+	struct timespec up, now;
+
+	if (clock_gettime(CLOCK_BOOTTIME, &up) != 0 || clock_gettime(CLOCK_REALTIME, &now) != 0)
+		return 0;
+	return (uint64_t)now.tv_sec - (uint64_t)up.tv_sec + p->start / 100;
+}
+
+static int fill_kinfo(long lp, struct darwin_kinfo_proc *k)
+{
+	struct proc_stat p;
+	char path[1024], line[512];
+	FILE *f;
+
+	if (read_stat(lp, &p) != 0)
+		return -1;
+	memset(k, 0, sizeof(*k));
+	k->p_starttime_sec = start_seconds(&p);
+	k->p_starttime_usec = (p.start % 100) * 10000;
+	// SIDL 1, SRUN 2, SSLEEP 3, SSTOP 4, SZOMB 5
+	k->p_stat = p.state == 'R' ? 2 : p.state == 'T' ? 4 : p.state == 'Z' ? 5 : 3;
+	k->p_flag = 0x4; // P_LP64
+	k->p_pid = (int32_t)machc_pid_to_darwin(lp);
+	k->p_nice = (char)p.nice;
+	k->p_priority = k->p_usrpri = 31;
+	k->p_uticks = p.utime;
+	k->p_sticks = p.stime;
+	const char *name = p.comm;
+	if (program_path(lp, path, sizeof(path)) == 0) {
+		const char *slash = strrchr(path, '/');
+		name = slash ? slash + 1 : path;
+	}
+	strncpy(k->p_comm, name, 16);
+	snprintf(path, sizeof(path), "/proc/%ld/status", lp);
+	if ((f = fopen(path, "r"))) {
+		while (fgets(line, sizeof(line), f)) {
+			unsigned r, e, sv;
+			if (sscanf(line, "Uid: %u %u %u", &r, &e, &sv) == 3)
+				k->cr_uid = (uint32_t)uid_out(e), k->p_ruid = (uint32_t)uid_out(r), k->p_svuid = (uint32_t)uid_out(sv);
+			if (sscanf(line, "Gid: %u %u %u", &r, &e, &sv) == 3) {
+				k->p_rgid = (uint32_t)gid_out(r), k->p_svgid = (uint32_t)gid_out(sv);
+				k->cr_groups[0] = (uint32_t)gid_out(e);
+				k->cr_ngroups = 1;
+			}
+		}
+		fclose(f);
+	}
+	k->cr_ref = 1;
+	k->p_refcnt = 1;
+	long pp = machc_pid_to_darwin(p.ppid);
+	k->e_ppid = (int32_t)(pp > 0 ? pp : 1);
+	long pg = machc_pid_to_darwin(p.pgrp);
+	k->e_pgid = (int32_t)(pg > 0 ? pg : p.pgrp);
+	long tp = p.tpgid > 0 ? machc_pid_to_darwin(p.tpgid) : -1;
+	k->e_tpgid = (int32_t)(tp > 0 ? tp : p.tpgid);
+	// no controlling terminal is NODEV, a Linux pts is shown as the Darwin ttys of the same number
+	k->e_tdev = -1;
+	if (p.tty > 0) {
+		unsigned maj = ((unsigned)p.tty >> 8) & 0xfff, min = ((unsigned)p.tty & 0xff) | (((unsigned)p.tty >> 12) & 0xfff00);
+		k->e_tdev = (int32_t)((maj << 24) | (min & 0xffffff));
+		k->e_flag |= 0x01; // EPROC_CTTY
+	}
+	// e_vm: the resident set in pages is vm_rssize, the third word
+	int32_t rss_pages = (int32_t)(p.rss / 4096);
+	memcpy(k->e_vm + 16, &rss_pages, 4);
+	return 0;
+}
+
+// kern.proc.{all,pid,pgrp,session,tty,uid,ruid}: the programs of this emulation that match
+static long kern_proc(const int *mib, unsigned count, void *oldp, size_t *oldlenp)
+{
+	uint32_t pairs[1024];
+	int what = count >= 3 ? mib[2] : 0, arg = count >= 4 ? mib[3] : 0;
+	size_t used = 0;
+	int n;
+
+	if (what != 0 && count < 4)
+		return -EINVAL;
+	n = machc_list_pids(pairs, 512);
+	if (n < 0)
+		return -EIO;
+	for (int i = 0; i < n; i++) {
+		long lp = (long)pairs[2 * i + 1];
+		struct darwin_kinfo_proc k;
+		if (!is_program(lp) || fill_kinfo(lp, &k) != 0)
+			continue;
+		int keep = what == 0 || (what == 1 && k.p_pid == arg) || (what == 2 && k.e_pgid == arg) ||
+		           (what == 4 && k.e_tdev == arg) || (what == 5 && (int)k.cr_uid == arg) ||
+		           (what == 6 && (int)k.p_ruid == arg) || what == 3;
+		if (!keep)
+			continue;
+		if (oldp) {
+			if (used + sizeof(k) > *oldlenp)
+				return -ENOMEM;
+			memcpy((uint8_t *)oldp + used, &k, sizeof(k));
+		}
+		used += sizeof(k);
+	}
+	// the size asked for first has room for a few more, as the kernel's estimate does
+	*oldlenp = oldp ? used : used + 8 * sizeof(struct darwin_kinfo_proc);
+	return 0;
+}
+
+// kern.procargs2: argc, the executable's path, padding, then the arguments and the environment, NUL-separated
+static long kern_procargs2(int dpid, void *oldp, size_t *oldlenp)
+{
+	char path[64], cmd[65536], exe[1024], *out;
+	long lp = machc_pid_to_linux(dpid);
+	int fd, n, argc = 0;
+	size_t cap = 65536, used;
+
+	if (lp <= 0 || !is_program(lp) || program_path(lp, exe, sizeof(exe)) != 0)
+		return -EINVAL;
+	if (!oldp) {
+		*oldlenp = cap;
+		return 0;
+	}
+	snprintf(path, sizeof(path), "/proc/%ld/cmdline", lp);
+	if ((fd = open(path, O_RDONLY)) < 0)
+		return -EINVAL;
+	n = (int)read(fd, cmd, sizeof(cmd) - 1);
+	close(fd);
+	if (n <= 0)
+		return -EINVAL;
+	cmd[n] = 0;
+	if (!(out = malloc(cap)))
+		return -ENOMEM;
+	used = 4;
+	size_t el = strlen(exe) + 1;
+	memcpy(out + used, exe, el);
+	used += el;
+	while (used % 8)
+		out[used++] = 0;
+	// the loader's options as program_path skips them, --argv0 names the program's argv[0]
+	const char *argv0 = NULL;
+	char *arg = cmd + strlen(cmd) + 1;
+	while (arg < cmd + n && !strncmp(arg, "--", 2)) {
+		int valued = !strcmp(arg, "--task") || !strcmp(arg, "--argv0");
+		int is0 = !strcmp(arg, "--argv0");
+		arg += strlen(arg) + 1;
+		if (valued && arg < cmd + n) {
+			if (is0)
+				argv0 = arg;
+			arg += strlen(arg) + 1;
+		}
+	}
+	for (int first = 1; arg < cmd + n; arg += strlen(arg) + 1, first = 0) {
+		const char *s = first ? (argv0 ? argv0 : exe) : arg;
+		size_t l = strlen(s) + 1;
+		if (used + l > cap)
+			break;
+		memcpy(out + used, s, l);
+		used += l;
+		argc++;
+	}
+	snprintf(path, sizeof(path), "/proc/%ld/environ", lp);
+	if ((fd = open(path, O_RDONLY)) >= 0) {
+		n = (int)read(fd, cmd, sizeof(cmd) - 1);
+		close(fd);
+		for (int i = 0; n > 0 && i < n && used < cap - 1;) {
+			size_t l = strnlen(cmd + i, (size_t)(n - i));
+			if (used + l + 1 > cap)
+				break;
+			memcpy(out + used, cmd + i, l);
+			out[used + l] = 0;
+			used += l + 1;
+			i += (int)l + 1;
+		}
+	}
+	memcpy(out, &argc, 4);
+	long r = 0;
+	if (used > *oldlenp)
+		used = *oldlenp;
+	memcpy(oldp, out, used);
+	*oldlenp = used;
+	free(out);
+	return r;
 }
 
 long darwin_proc_info(long call, long pid, long flavor, long arg, void *buf, size_t size, long (*pid_in)(long),
