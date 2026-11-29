@@ -15,19 +15,23 @@ the flake takes as an input.
 
 ## Building
 
-PureDarwin's main branch isn't public yet, so for now you need a local
-checkout and have to point the flake at it:
+The flake takes PureDarwin from the private PureDarwin-staging repository,
+so you need access to it on GitHub, and Nix needs a token that can read it
+(`access-tokens = github.com=<token>` in nix.conf):
+
+    nix build .#pdlinux
+
+To build against a local checkout:
 
     nix build --override-input puredarwin path:/path/to/PureDarwin .#pdlinux
 
-Later this will also work with a private mirror's URL in place of the path.
 `flake.lock` pins the PureDarwin revision this was last built against.
 
 ## Running
 
-    nix run --override-input puredarwin path:/path/to/PureDarwin .#runners.textmate
-    nix run --override-input puredarwin path:/path/to/PureDarwin .#runners.shell
-    nix run --override-input puredarwin path:/path/to/PureDarwin .#runners.tests
+    nix run .#runners.textmate
+    nix run .#runners.shell
+    nix run .#runners.tests
 
 The x86_64 runners also include `gpu` (vulkaninfo, eglinfo and a Vulkan clear
 check through the host's render node) and `swift` (PureDarwin's Swift smoke

@@ -139,17 +139,17 @@
         "xnu-loader": "xnu-loader"
       },
       "locked": {
-        "type": "github",
+        "lastModified": 1795945083,
+        "narHash": "sha256-H/JHA/kckuuS+w1sbX0NLZUCbzS3AUOBswc3S8PxJqk=",
         "owner": "PureDarwin",
-        "repo": "PureDarwin",
-        "rev": "2654b8b7c11c192b4071ec2102b90f4e425c9fcd",
-        "lastModified": 1795941400,
-        "narHash": "sha256-gcrtyS9/i+T2O0p21WlLWQhFRd8HuEexYHFugoaWSv8="
+        "repo": "PureDarwin-staging",
+        "rev": "b3cbddcbbacf7c276f2ef75085f4558a411f0ca0",
+        "type": "github"
       },
       "original": {
-        "type": "github",
         "owner": "PureDarwin",
-        "repo": "PureDarwin"
+        "repo": "PureDarwin-staging",
+        "type": "github"
       }
     },
     "root": {

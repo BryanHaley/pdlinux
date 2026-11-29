@@ -2,11 +2,10 @@
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 {
   inputs = {
-    # the frameworks and the Darwin userland come from PureDarwin. Its main branch isn't on GitHub yet, so building
-    # currently needs a local checkout:
-    #   nix build --override-input puredarwin path:/home/vali/development/darwin/PureDarwin
-    # (or a private mirror's URL later). The lock pins the PureDarwin rev this was built against.
-    puredarwin.url = "github:PureDarwin/PureDarwin";
+    # the frameworks and the Darwin userland come from PureDarwin's staging repository, which is private,
+    # so fetching it needs GitHub access to it. A local checkout works too:
+    #   nix build --override-input puredarwin path:/path/to/PureDarwin
+    puredarwin.url = "github:PureDarwin/PureDarwin-staging";
     nixpkgs.follows = "puredarwin/nixpkgs";
   };
 
