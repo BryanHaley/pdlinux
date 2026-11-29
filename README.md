@@ -68,9 +68,20 @@ The image is built as a stream, so it never lands in the Nix store as a tarball:
     docker run pdlinux /bin/sw_vers
     docker run -v ~/macos-bin:/mac:ro pdlinux /mac/ls -la /
 
-`docker-image-cli` builds `pdlinux:cli`, the same thing without the GUI
-frameworks and the desktop, at about two thirds of the size. `pdlinux-bundle-cli`
-is its counterpart for `nix profile install`.
+There are three tags, each built from its own attribute, and each one adds to
+the one before it. The system tree is split into a store path per tier, so the
+bigger images reuse the smaller ones' layers and pulling `cli` after `base`
+only fetches what `cli` adds.
+
+| Tag | Attribute | What's in it | Download (gzip) | Unpacked | Extra download over the smaller tag |
+|---|---|---|---|---|---|
+| `base` | `docker-image-base` | dyld, libSystem, zsh, bash and the command-line tools that only need libSystem and a few plain libraries | 114 MB | 364 MB | |
+| `cli` | `docker-image-cli` | `base` plus CoreFoundation, Foundation and the other non-GUI frameworks, and the tools that use them | 233 MB | 750 MB | 119 MB |
+| `latest` | `docker-image` | `cli` plus the GUI frameworks, Mesa, the desktop and its apps | 349 MB | 1139 MB | 116 MB |
+
+The download sizes are the gzipped layers, which is what a registry would serve.
+`pdlinux-bundle-base` and `pdlinux-bundle-cli` are the matching bundles for
+`nix profile install`.
 
 The entrypoint is `pdlinux-run` and the default command is a login zsh. It runs
 under Docker's default seccomp profile with no extra flags, and as a non-root

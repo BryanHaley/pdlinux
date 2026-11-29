@@ -27,13 +27,21 @@
             src = ./tests;
             inherit (pd) darwinCrossToolchain nativeLd appleSdk libSystem corefoundation;
           } // lib.optionalAttrs arm64 { inherit (pd) targetTriple; });
-          bundle = import ./nix/bundle.nix { inherit pkgs lib pdlinux systemTree; };
-          # the same without the GUI stack, for command-line use
-          bundleCli = import ./nix/bundle.nix { inherit pkgs lib pdlinux; systemTree = pd.pdlinux-system-tree-cli; suffix = "-cli"; tag = "cli"; };
+          # the images and bundles: base runs command-line programs on libSystem, cli adds the frameworks, the full one
+          # the desktop. Each tier of the tree is its own store path, so the larger images reuse the smaller ones' layers
+          tiers = pd.pdlinux-tree-tiers;
+          mkBundle = suffix: tag: parts: import ./nix/bundle.nix {
+            inherit pkgs lib pdlinux suffix tag;
+            systemTree = pkgs.callPackage ./nix/merged-root.nix { name = "pdlinux-root" + suffix; inherit parts; };
+          };
+          bundle = mkBundle "" "latest" [ tiers.base tiers.cli tiers.gui ];
+          bundleCli = mkBundle "-cli" "cli" [ tiers.base tiers.cli ];
+          bundleBase = mkBundle "-base" "base" [ tiers.base ];
           runners = import ./nix/runners.nix { inherit pkgs lib pd pdlinux tests systemTree arm64; };
         in {
           packages = { default = pdlinux; inherit pdlinux tests; pdlinux-bundle = bundle.bundle; inherit (bundle) docker-image;
-            pdlinux-bundle-cli = bundleCli.bundle; docker-image-cli = bundleCli.docker-image; } // lib.optionalAttrs (runners ? textmate-app) { inherit (runners) textmate-app; };
+            pdlinux-bundle-cli = bundleCli.bundle; docker-image-cli = bundleCli.docker-image;
+            pdlinux-bundle-base = bundleBase.bundle; docker-image-base = bundleBase.docker-image; } // lib.optionalAttrs (runners ? textmate-app) { inherit (runners) textmate-app; };
           runners = removeAttrs runners [ "textmate-app" ];
         };
       all = lib.genAttrs systems perSystem;
