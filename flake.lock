@@ -142,9 +142,9 @@
         "type": "github",
         "owner": "PureDarwin",
         "repo": "PureDarwin",
-        "rev": "5663d1a212817d6544a0ec7653d98a4c29b2b0b6",
-        "lastModified": 1795931592,
-        "narHash": "sha256-/j8wZ90Q/G+gDtOgaVCzFuJ7czHWT/2KeG8vmNgp4f8="
+        "rev": "c92251eabada4c8a095cc884c8ade0888360a3d6",
+        "lastModified": 1795938561,
+        "narHash": "sha256-eJYVywLtqoIq0FIT7hXfUdT7UHQH+XymQNQH5qvDhho="
       },
       "original": {
         "type": "github",
