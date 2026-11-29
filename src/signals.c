@@ -13,6 +13,7 @@
 
 #include "arch.h"
 #include "signals.h"
+#include "threads.h"
 
 // the selector syscall user dispatch reads, owned by darwin_syscalls.c
 extern __thread volatile char dispatch_selector;
@@ -212,18 +213,17 @@ static const int reg_of[18] = { REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RDI, REG
 
 // the handler runs with %rbp on a two-word record of the interrupted frame, so a frame-pointer walk goes on from the
 // handler into the code that was interrupted, as it does through Darwin's _sigtramp
-void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake);
+void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t newsp);
 __asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,@function\npdlinux_call_handler:\n"
-        "	push %rbp\n	mov %rdi, %rax\n	mov %rsi, %rdi\n	mov %rdx, %rsi\n	mov %rcx, %rdx\n	mov %r8, %rbp\n"
-        "	call *%rax\n	pop %rbp\n	ret\n.size pdlinux_call_handler,.-pdlinux_call_handler\n");
+        "	push %rbp\n	push %rbx\n	mov %rsp, %rbx\n	mov %rdi, %rax\n	mov %rsi, %rdi\n	mov %rdx, %rsi\n"
+        "	mov %rcx, %rdx\n	mov %r8, %rbp\n	test %r9, %r9\n	jz 1f\n	mov %r9, %rsp\n1:	and $-16, %rsp\n"
+        "	call *%rax\n	mov %rbx, %rsp\n	pop %rbx\n	pop %rbp\n	ret\n.size pdlinux_call_handler,.-pdlinux_call_handler\n");
 
 #endif
 
 // every caught signal comes here first, then runs the program's handler with its system calls trapping again
-#ifdef PD_ARM64
 struct app_ss { uint64_t sp, size; int32_t flags; };
 extern __thread struct app_ss pd_app_ss;
-#endif
 static void deliver(int lsig, siginfo_t *si, void *ctx)
 {
 #ifndef PD_ARM64
@@ -314,9 +314,20 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 		}
 	}
 #else
-	duc.stack_sp = (uint64_t)lc->uc_stack.ss_sp;
-	duc.stack_size = lc->uc_stack.ss_size;
-	duc.stack_flags = (lc->uc_stack.ss_flags & SS_ONSTACK) ? 1 : (lc->uc_stack.ss_flags & SS_DISABLE) ? 4 : 0;
+	// the host's signal stack is the trap stack, the program's own one is only recorded and switched to here
+	uint64_t newsp = 0;
+	{
+		uint64_t isp = (uint64_t)g[REG_RSP];
+		int inside = pd_app_ss.sp && isp >= pd_app_ss.sp && isp < pd_app_ss.sp + pd_app_ss.size;
+
+		duc.stack_sp = pd_app_ss.sp;
+		duc.stack_size = pd_app_ss.size;
+		duc.stack_flags = inside ? 1 : pd_app_ss.flags;
+		if ((actions[dsig].flags & D_SA_ONSTACK) && !(pd_app_ss.flags & 4) && !inside)
+			newsp = (pd_app_ss.sp + pd_app_ss.size) & ~15ull;
+		else if (darwin_on_trap_stack((uint64_t)&info) && !darwin_on_trap_stack(isp))
+			newsp = (isp - 256) & ~15ull; // below the red zone of the interrupted frame
+	}
 #endif
 	duc.mcsize = sizeof(dmc);
 	duc.mcontext = (uint64_t)&dmc;
@@ -324,7 +335,7 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
 #else
 	dispatch_selector = SELECTOR_BLOCK;
-	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake);
+	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake, newsp);
 	dispatch_selector = SELECTOR_ALLOW;
 #endif
 
@@ -496,8 +507,7 @@ long darwin_sigpending(uint32_t *set)
 	return 0;
 }
 
-// Darwin's stack_t is sp, size, flags; Linux's is sp, flags, size. SS_ONSTACK is 1 on both, SS_DISABLE 4 and 2
-#ifdef PD_ARM64
+// sigaltstack: Darwin flags SS_ONSTACK 1, SS_DISABLE 4
 // the host's signal stack is the emulation's own and never changes: the program's stack is kept here and used for
 // the handlers that ask for it
 __thread struct app_ss pd_app_ss = { 0, 0, 4 };
@@ -519,25 +529,3 @@ long darwin_sigaltstack(const void *ss, void *oss)
 	}
 	return 0;
 }
-#else
-long darwin_sigaltstack(const void *ss, void *oss)
-{
-	struct { uint64_t sp, size; int32_t flags; } const *d = ss;
-	stack_t l, lo;
-
-	if (d) {
-		l.ss_sp = (void *)d->sp;
-		l.ss_size = d->size;
-		l.ss_flags = (d->flags & 4) ? SS_DISABLE : 0;
-	}
-	if (syscall(SYS_sigaltstack, d ? &l : NULL, &lo) != 0)
-		return -errno;
-	if (oss) {
-		struct { uint64_t sp, size; int32_t flags; } *o = oss;
-		o->sp = (uint64_t)lo.ss_sp;
-		o->size = lo.ss_size;
-		o->flags = ((lo.ss_flags & SS_ONSTACK) ? 1 : 0) | ((lo.ss_flags & SS_DISABLE) ? 4 : 0);
-	}
-	return 0;
-}
-#endif

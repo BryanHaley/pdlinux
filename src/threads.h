@@ -12,6 +12,7 @@ extern __thread uint32_t thread_port;
 void darwin_bsdthread_register(uint64_t start, const void *data, uint64_t size);
 uint32_t darwin_thread_port_tid(uint32_t port);
 int darwin_thread_trap_setup(void);
+int darwin_on_trap_stack(uint64_t sp);
 long darwin_bsdthread_create(uint64_t func, uint64_t arg, uint64_t stack, uint64_t pthread, uint64_t flags);
 long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, uint32_t sem,
                                 int (*signal_semaphore)(uint32_t));

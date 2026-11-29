@@ -109,6 +109,12 @@ static void thread_leave(void)
 }
 
 // the per-thread state syscall user dispatch needs: a stack for the trap handler and this thread's own selector
+// whether sp is on this thread's trap stack, where the host delivers signals
+int darwin_on_trap_stack(uint64_t sp)
+{
+	return trap_stack && sp >= (uint64_t)trap_stack && sp < (uint64_t)trap_stack + TRAP_STACK;
+}
+
 int darwin_thread_trap_setup(void)
 {
 #ifdef PD_ARM64
