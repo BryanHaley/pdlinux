@@ -138,7 +138,7 @@ int main(int argc, char **argv)
 	task_array_t tasks;
 	mach_msg_type_number_t ncnt = 0;
 	int found = 0;
-	if (processor_set_tasks_with_flavor(pset, TASK_FLAVOR_CONTROL, &tasks, &ncnt) == KERN_SUCCESS) {
+	if (processor_set_tasks(pset, &tasks, &ncnt) == KERN_SUCCESS) {
 		for (mach_msg_type_number_t i = 0; i < ncnt; i++) {
 			int tp = 0;
 			if (pid_for_task(tasks[i], &tp) == KERN_SUCCESS && tp == pid)
@@ -148,6 +148,11 @@ int main(int argc, char **argv)
 		}
 	}
 	CHECK(found, "processor_set_tasks lists the child");
+	thread_act_array_t all;
+	mach_msg_type_number_t acnt = 0;
+	CHECK(processor_set_threads(pset, &all, &acnt) == KERN_SUCCESS && acnt >= 2, "processor_set_threads: the parent's and the child's");
+	for (mach_msg_type_number_t i = 0; i < acnt; i++)
+		mach_port_deallocate(mach_task_self(), all[i]);
 
 	int mib[CTL_MAXNAME];
 	size_t miblen = CTL_MAXNAME;
