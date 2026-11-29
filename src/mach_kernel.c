@@ -415,6 +415,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->cnt = 1;
 		return MACH_MSG_SUCCESS;
 	}
+	case 216: // host_statistics, the same flavors in their 32-bit forms
 	case 219: // host_statistics64
 		return host_statistics(buf, &copy);
 	case 204: { // host_processor_info(host, flavor): PROCESSOR_CPU_LOAD_INFO, the ticks of every cpu, out of line
