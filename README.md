@@ -42,6 +42,11 @@ The runners use your Wayland session if there is one, otherwise your X
 display, and fall back to a headless sway of their own. Set `PD_RUN` to pick
 the directory that holds the desktop's sockets, logs and guest state.
 
+On a Wayland session each app window is an ordinary window of your compositor,
+with its menus in a strip inside the window and the compositor's own title bar
+when it offers one. Set `PDLINUX_DISPLAY=wayland-desktop` to bring up
+PureDarwin's menu bar, Dock and Finder there as well.
+
 ## Install
 
 `pdlinux-bundle` is the loader, machd and the PureDarwin system tree together,

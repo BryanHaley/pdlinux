@@ -20,6 +20,9 @@ let
         export PD_SWAY
         if [ -n "''${DISPLAY:-}" ]; then export PD_BACKEND=x11; fi
       fi
+    else
+      # on a Wayland session the apps are its own windows, PDLINUX_DISPLAY=wayland-desktop brings MenuBar, Dock and Finder
+      export PDLINUX_DISPLAY=''${PDLINUX_DISPLAY:-wayland-rootless}
     fi
     export HOME=/var/root
   '';

@@ -12,6 +12,8 @@
 # PD_SWAY     a sway binary to start as the compositor; leave unset to use the WAYLAND_DISPLAY already running
 # PD_BACKEND  the compositor's backend: headless (default) or x11, a window on the X display in DISPLAY
 # PD_SIZE     the compositor output size, default 1280x800 headless and the window manager's choice for x11
+# PDLINUX_DISPLAY  wayland-rootless: on the WAYLAND_DISPLAY already running, no MenuBar, Dock or Finder, each window
+#             a window of that compositor with its menus in the window, wayland-desktop: the whole shell there too
 #
 # Everything started here gets PureDarwin's environment, not the host's: the host's SHELL or PATH would
 # find the host's programs, which the loader runs as they are. Only the display and PD_*/PDLINUX_* variables pass.
@@ -129,6 +131,11 @@ start)
 		export WAYLAND_DISPLAY=$(basename "$WAYLAND_DISPLAY")
 	fi
 	echo "${WAYLAND_DISPLAY:-wayland-0}" > $run/display
+	# apps alone on the host compositor: no shell of our own to compete with the host's
+	if [ "${PDLINUX_DISPLAY:-}" = wayland-rootless ]; then
+		[ -z "${PD_SWAY:-}" ] || { echo "desktop.sh: wayland-rootless takes the host compositor, not PD_SWAY" >&2; exit 1; }
+		apps=
+	fi
 	# the tree's own desktop jobs, argon-session (Dock, MenuBar) and the console login, are switched off in launchd's
 	# overrides database: this script starts the shell, a second Dock or MenuBar would fight it for the same surfaces
 	for db in $run/pdlinux-state/var/db/launchd/org.puredarwin.launchd $run/pdlinux-state/var/db/launchd/com.apple.launchd; do
