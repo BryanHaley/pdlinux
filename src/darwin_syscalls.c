@@ -32,6 +32,7 @@
 #include "vmmap.h"
 #include "attrlist.h"
 #include "darwin_syscalls.h"
+#include "foreign.h"
 #include "memobj.h"
 #include "drm.h"
 #include "mach_kernel.h"
@@ -2048,7 +2049,13 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 486: return raw(SYS_pwrite64, a[0], a[2], a[3], a[4], 0, 0);
 	case 487: return raw(SYS_writev, a[0], a[2], a[3], 0, 0, 0);
 	case 440: return -EPERM; // memorystatus_control: no memory pressure controls here
-	case 538: case 539: return -EPERM; // task_inspect_for_pid, task_read_for_pid: no other task ports yet
+	case 538: case 539: { // task_inspect_for_pid, task_read_for_pid: the same task ports as task_for_pid
+		uint32_t name = 0;
+		if (foreign_task_for_pid((int)a[1], &name) != 0)
+			return -EPERM;
+		*(uint32_t *)a[2] = name;
+		return 0;
+	}
 	case 154: case 415: return raw(SYS_pwrite64, a[0], a[1], a[2], a[3], 0, 0);
 	case 95: case 408: return raw(SYS_fsync, a[0], 0, 0, 0, 0, 0);
 	case 138: case 139: { // utimes, futimes: Darwin's timeval is a long and an int, with the int's upper half unset
@@ -2451,10 +2458,19 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 			*(int *)a[1] = (int)pid_out(raw(SYS_getpid, 0, 0, 0, 0, 0, 0));
 			return KERN_SUCCESS;
 		}
+		if (foreign_is_name((uint32_t)a[0]))
+			return foreign_pid_for_task((uint32_t)a[0], (int *)a[1]);
 		int r = machc_pid_for_task((uint32_t)a[0], &pid);
 		if (r == 0)
 			*(int *)a[1] = pid;
 		return r;
+	}
+	case 44: case 45: { // task_name_for_pid, task_for_pid(target, pid, &task): own user's processes, or any for root
+		uint32_t name = 0;
+		long kr = foreign_task_for_pid((int)a[1], &name);
+		if (kr == KERN_SUCCESS)
+			*(uint32_t *)a[2] = name;
+		return kr;
 	}
 	case 91: return machc_timer_create(); // mk_timer_create
 	case 92: return machc_timer_destroy((uint32_t)a[0]); // mk_timer_destroy(name)
@@ -2509,8 +2525,12 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		return 0;
 	}
 	case 18: // mach_port_deallocate(task, name)
+		if (foreign_is_name((uint32_t)a[1]))
+			return foreign_mod_refs((uint32_t)a[1], -1);
 		return machc_is_broker_name((uint32_t)a[1]) ? machc_dealloc((uint32_t)a[1]) : KERN_SUCCESS;
 	case 19: // mach_port_mod_refs(task, name, right, delta)
+		if (foreign_is_name((uint32_t)a[1]))
+			return a[2] == 0 ? foreign_mod_refs((uint32_t)a[1], (int32_t)a[3]) : KERN_SUCCESS;
 		return machc_is_broker_name((uint32_t)a[1]) ? machc_mod_refs((uint32_t)a[1], (uint32_t)a[2], (int32_t)a[3])
 		                                            : KERN_SUCCESS;
 	case 21: // mach_port_insert_right(task, name, poly, disposition): a send right from the receive right of the name
@@ -2635,6 +2655,12 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 				rcv_size = ((uint32_t *)v)[5];
 		}
 		if (opt & 1) {
+			if (foreign_handles(remote, (int32_t)((uint64_t)a[4] >> 32))) {
+				uint32_t r = foreign_message(send_buf, remote, (uint32_t)((uint64_t)a[3] >> 32), (int32_t)((uint64_t)a[4] >> 32));
+				if (rcv_buf != send_buf && (opt & 2))
+					memcpy(rcv_buf, send_buf, ((uint32_t *)send_buf)[1]);
+				return r;
+			}
 			if (remote == 0x103 || remote == 0x203 || remote == 0x303 || remote == 0x403 || remote == 0x503) {
 				uint32_t r = mach_kernel_message(send_buf, a[2], a[3], a[4], trace);
 				if (rcv_buf != send_buf && (opt & 2))

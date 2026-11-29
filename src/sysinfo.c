@@ -25,12 +25,14 @@
 #include "machc.h"
 #include "arch.h"
 #include "sysinfo.h"
+#include "foreign.h"
 
 long uid_out(long uid);
 long gid_out(long gid);
 
 #define CTL_KERN 1
 #define CTL_HW 6
+#define PROC_CPUTYPE_OID 0x7000 // an OID_AUTO number, as the kernel would hand out
 #define KERN_OSTYPE 1
 #define KERN_OSRELEASE 2
 #define KERN_OSREV 3
@@ -157,6 +159,29 @@ static long boottime_out(void *oldp, size_t *oldlenp)
 	return 0;
 }
 
+// vm.loadavg: struct loadavg, three fixed-point averages scaled by fscale (1 << 11), then fscale as a long
+static long loadavg_out(void *oldp, size_t *oldlenp)
+{
+	struct { uint32_t ldavg[3], pad; int64_t fscale; } la = { { 0, 0, 0 }, 0, 2048 };
+	double l[3] = { 0, 0, 0 };
+	FILE *f = fopen("/proc/loadavg", "re");
+
+	if (f) {
+		if (fscanf(f, "%lf %lf %lf", &l[0], &l[1], &l[2]) != 3)
+			l[0] = l[1] = l[2] = 0;
+		fclose(f);
+	}
+	for (int i = 0; i < 3; i++)
+		la.ldavg[i] = (uint32_t)(l[i] * 2048);
+	if (oldp) {
+		if (*oldlenp < sizeof(la))
+			return -ENOMEM;
+		memcpy(oldp, &la, sizeof(la));
+	}
+	*oldlenp = sizeof(la);
+	return 0;
+}
+
 long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *oldlenp, const void *newp)
 {
 	char buf[128];
@@ -170,6 +195,8 @@ long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *o
 		return -EPERM;
 	if (!strcmp(buf, "kern.boottime"))
 		return boottime_out(oldp, oldlenp);
+	if (!strcmp(buf, "vm.loadavg"))
+		return loadavg_out(oldp, oldlenp);
 	if (lookup(buf, &v) != 0) {
 		if (getenv("PDLINUX_TRACE_SYSCTL"))
 			fprintf(stderr, "pdlinux: sysctl %s not known\n", buf);
@@ -345,6 +372,20 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 		return -ENOENT;
 	if (count == 6 && mib[0] == 4 && mib[1] == 17 && mib[4] == 3 && newp == NULL && oldlenp)
 		return net_iflist(oldp, oldlenp);
+	// sysctl's own name lookup, {0, 3}: only the names that are no fixed number, sysctl.proc_cputype for one
+	if (count == 2 && mib[0] == 0 && mib[1] == 3 && newp && oldlenp) {
+		if (strncmp(newp, "sysctl.proc_cputype", 20) != 0)
+			return -ENOENT;
+		if (*oldlenp < 2 * sizeof(int))
+			return -ENOMEM;
+		((int *)oldp)[0] = 0, ((int *)oldp)[1] = PROC_CPUTYPE_OID;
+		*oldlenp = 2 * sizeof(int);
+		return 0;
+	}
+	if (count == 3 && mib[0] == 0 && mib[1] == PROC_CPUTYPE_OID && newp == NULL && oldlenp)
+		return foreign_proc_cputype(mib[2], oldp, oldlenp);
+	if (count == 2 && mib[0] == 2 && mib[1] == 2 && newp == NULL && oldlenp) // vm.loadavg
+		return loadavg_out(oldp, oldlenp);
 	if (count == 2 && mib[0] == CTL_KERN && mib[1] == 21 && newp == NULL)
 		return boottime_out(oldp, oldlenp);
 	if (count >= 3 && mib[0] == CTL_KERN && mib[1] == 14 && newp == NULL && oldlenp) // KERN_PROC
