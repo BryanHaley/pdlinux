@@ -42,6 +42,37 @@ The runners use your Wayland session if there is one, otherwise your X
 display, and fall back to a headless sway of their own. Set `PD_RUN` to pick
 the directory that holds the desktop's sockets, logs and guest state.
 
+## Install
+
+`pdlinux-bundle` is the loader, machd and the PureDarwin system tree together,
+with two commands on your PATH:
+
+    nix profile install .#pdlinux-bundle
+    pdlinux-shell
+    pdlinux-run sw_vers
+    pdlinux-run ./some-macos-tool --help
+
+`pdlinux-run` looks a bare name up in the tree's bin directories, and tries an
+absolute path in the tree before the host. With no program it starts zsh.
+Guest state goes under `$XDG_RUNTIME_DIR/pdlinux`, or
+`~/.local/state/pdlinux` when there's no runtime directory. You don't need to
+set anything, but `PDLINUX_ROOT` and `PD_RUN` still override the tree and the
+state directory. `nix run .#pdlinux-bundle` drops you straight into the shell.
+
+## Docker
+
+The image is built as a stream, so it never lands in the Nix store as a tarball:
+
+    nix build .#docker-image && ./result | docker load
+    docker run -it pdlinux
+    docker run pdlinux /bin/sw_vers
+    docker run -v ~/macos-bin:/mac:ro pdlinux /mac/ls -la /
+
+The entrypoint is `pdlinux-run` and the default command is a login zsh. It runs
+under Docker's default seccomp profile with no extra flags, and as a non-root
+`--user` or with `--read-only --tmpfs /tmp`. Mach memory entries live in
+`/dev/shm`, so give GUI-heavy work a bigger `--shm-size` than the 64M default.
+
 ## Licence
 
 MPL-2.0 OR BSD-2-Clause, see LICENSE and NOTICE.
