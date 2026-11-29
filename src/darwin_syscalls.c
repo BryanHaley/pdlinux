@@ -926,6 +926,11 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 			mkdir(buf, 01777);
 		return buf;
 	}
+	// a Darwin ttys is the Linux pts of the same number
+	if (!strncmp(path, "/dev/ttys", 9) && path[9] >= '0' && path[9] <= '9' && strspn(path + 9, "0123456789") == strlen(path + 9)) {
+		snprintf(buf, size, "/dev/pts/%d", atoi(path + 9));
+		return buf;
+	}
 	// the console is a file in the state directory: the host's console is root's, a Darwin system process writes to it
 	if (!strcmp(path, "/dev/console") && getenv("PDLINUX_CONSOLE")) {
 		snprintf(buf, size, "%s", getenv("PDLINUX_CONSOLE"));
@@ -1083,6 +1088,16 @@ int pdlinux_root_fd(int fd)
 	struct stat a, b;
 
 	return pd_root && fstat(fd, &a) == 0 && stat(pd_root, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// a descriptor open on the guest's /dev, whose listing also names the ttys
+int pdlinux_dev_fd(int fd)
+{
+	char dev[4096];
+	struct stat a, b;
+
+	snprintf(dev, sizeof(dev), "%s/dev", pd_root ? pd_root : "");
+	return fstat(fd, &a) == 0 && (stat(dev, &b) == 0 || stat("/dev", &b) == 0) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
 // an entry of the root that links to an absolute host path, as the type of what it leads to: the guest does not see the host
@@ -1978,6 +1993,19 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 25: return uid_out(geteuid());
 	case 43: return gid_out(getegid());
 	case 47: return gid_out(getgid());
+	case 79: { // getgroups(count, list): the gids are 32-bit on both sides
+		gid_t g[64];
+		int n = getgroups(64, g);
+		if (n < 0)
+			return -errno;
+		if (a[0] == 0)
+			return n;
+		if (a[0] < n)
+			return -EINVAL;
+		for (int i = 0; i < n; i++)
+			((uint32_t *)a[1])[i] = (uint32_t)gid_out(g[i]);
+		return n;
+	}
 	// setuid, setgid, seteuid, setegid: under rootless, becoming root is what the process already is, and a job that
 	// asks for another user (launchd's UserName) keeps running as it is: there is no privilege to drop
 	case 23: case 181: case 182: case 183:

@@ -411,6 +411,41 @@ struct linux_dirent64 {
 // Darwin's dirent with 64-bit inodes: ino, seekoff, reclen, namlen, type, then the name, records 8-aligned
 int pdlinux_root_fd(int fd);
 int pdlinux_leak_type(int fd, const char *name);
+int pdlinux_dev_fd(int fd);
+
+// after its own entries the guest's /dev names a ttysNNN for each Linux pts, as ttyname looks a terminal up there
+static char dev_ttys_done[1024];
+
+static size_t dev_ttys(int fd, char *buf, size_t size)
+{
+	size_t out = 0;
+	DIR *d;
+	struct dirent *e;
+
+	if (fd < 0 || fd >= (int)sizeof(dev_ttys_done) || dev_ttys_done[fd] || !(d = opendir("/dev/pts")))
+		return 0;
+	while ((e = readdir(d))) {
+		char name[32];
+		if (e->d_name[0] < '0' || e->d_name[0] > '9')
+			continue;
+		size_t namlen = (size_t)snprintf(name, sizeof(name), "ttys%03d", atoi(e->d_name)), reclen = (21 + namlen + 1 + 7) & ~(size_t)7;
+		if (out + reclen > size)
+			break;
+		char *r = buf + out;
+		uint64_t ino = e->d_ino;
+		uint16_t rl = (uint16_t)reclen, nl = (uint16_t)namlen;
+		memset(r, 0, reclen);
+		memcpy(r, &ino, 8);
+		memcpy(r + 16, &rl, 2);
+		memcpy(r + 18, &nl, 2);
+		r[20] = 2; // DT_CHR
+		memcpy(r + 21, name, namlen);
+		out += reclen;
+	}
+	closedir(d);
+	dev_ttys_done[fd] = 1;
+	return out;
+}
 
 long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep)
 {
@@ -421,9 +456,13 @@ long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep)
 	if (basep)
 		*basep = pos < 0 ? 0 : pos;
 	int root = pdlinux_root_fd(fd);
+	if (pos == 0 && fd >= 0 && fd < (int)sizeof(dev_ttys_done))
+		dev_ttys_done[fd] = 0;
 	n = syscall(SYS_getdents64, fd, tmp, want);
 	if (n < 0)
 		return -errno;
+	if (n == 0 && pdlinux_dev_fd(fd))
+		return (long)dev_ttys(fd, buf, size);
 	// the root's first read also names /Volumes, which is the state directory's
 	if (root && pos == 0 && size > 64) {
 		char *r = buf;
