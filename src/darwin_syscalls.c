@@ -2002,6 +2002,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_mknodat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
 	case 34: case 35: return 0; // chflags, fchflags: no BSD file flags on the host file systems, kept as asked
 	case 131: return raw(SYS_flock, a[0], a[1], 0, 0, 0, 0); // flock: LOCK_SH 1, EX 2, NB 4, UN 8 on both
+	case 132: return raw(SYS_mknodat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), S_IFIFO | (a[1] & 07777), 0, 0, 0); // mkfifo
 	case 83: case 86: { // setitimer(which, new, old), getitimer(which, cur): Darwin's timeval is a long and an int
 		struct itimerval n, o;
 		const int64_t *in = (const int64_t *)a[1];
