@@ -3,9 +3,9 @@
 {
   inputs = {
     # the frameworks and the Darwin userland come from PureDarwin's staging repository, which is private,
-    # so fetching it needs GitHub access to it. A local checkout works too:
+    # so fetching it needs GitHub access over SSH. A local checkout works too:
     #   nix build --override-input puredarwin path:/path/to/PureDarwin
-    puredarwin.url = "github:PureDarwin/PureDarwin-staging";
+    puredarwin.url = "git+ssh://git@github.com/PureDarwin/PureDarwin-staging?ref=main&submodules=1";
     nixpkgs.follows = "puredarwin/nixpkgs";
   };
 

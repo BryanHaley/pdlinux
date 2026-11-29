@@ -140,16 +140,19 @@
       },
       "locked": {
         "lastModified": 1795945083,
-        "narHash": "sha256-H/JHA/kckuuS+w1sbX0NLZUCbzS3AUOBswc3S8PxJqk=",
-        "owner": "PureDarwin",
-        "repo": "PureDarwin-staging",
+        "narHash": "sha256-fNC6N5l2twSxo6KXTK/06Qe5YARjznwp7TPwETaDCxA=",
+        "ref": "main",
         "rev": "b3cbddcbbacf7c276f2ef75085f4558a411f0ca0",
-        "type": "github"
+        "revCount": 1724,
+        "submodules": true,
+        "type": "git",
+        "url": "ssh://git@github.com/PureDarwin/PureDarwin-staging"
       },
       "original": {
-        "owner": "PureDarwin",
-        "repo": "PureDarwin-staging",
-        "type": "github"
+        "ref": "main",
+        "submodules": true,
+        "type": "git",
+        "url": "ssh://git@github.com/PureDarwin/PureDarwin-staging"
       }
     },
     "root": {

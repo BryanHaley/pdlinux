@@ -16,8 +16,8 @@ the flake takes as an input.
 ## Building
 
 The flake takes PureDarwin from the private PureDarwin-staging repository,
-so you need access to it on GitHub, and Nix needs a token that can read it
-(`access-tokens = github.com=<token>` in nix.conf):
+so you need access to it on GitHub. Nix fetches it over SSH with your key,
+submodules included:
 
     nix build .#pdlinux
 
