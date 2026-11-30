@@ -2887,6 +2887,30 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return 0;
 		return ts.tv_sec * 1000000000L + ts.tv_nsec;
 	}
+	case 430: { // fileport_makeport(fd, &name): a port standing for the open file, which any task holding it can turn back into a descriptor
+		uint32_t n;
+		int fd = (int)a[0];
+
+		if (raw(SYS_fcntl, fd, F_GETFD, 0, 0, 0, 0) < 0)
+			return -EBADF;
+		if (machc_alloc(1, &n) != 0)
+			return -EAGAIN;
+		if (machc_memfd_put(n, fd) != 0) {
+			machc_destruct(n, 1);
+			return -EAGAIN;
+		}
+		machc_mod_refs(n, 1, -1); // only the send right stays, the file lives while one does
+		*(uint32_t *)a[1] = n;
+		return 0;
+	}
+	case 431: { // fileport_makefd(name): a new descriptor of the file the port stands for
+		int fd = -1;
+
+		if (machc_memfd_get((uint32_t)a[0], &fd) != 0)
+			return -EINVAL;
+		raw(SYS_fcntl, fd, F_SETFD, 0, 0, 0, 0);
+		return fd;
+	}
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read
 	case 347: return darwin_getfsstat((char *)a[0], a[1]);
 	case 426: return darwin_getfsstat((char *)a[0], a[1]);
