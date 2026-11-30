@@ -117,7 +117,29 @@ static int lookup(const char *name, struct value *v)
 	         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.activecpu") || !strcmp(name, "hw.logicalcpu_max") ||
 	         !strcmp(name, "hw.physicalcpu_max"))
 		*v = (struct value){ I32, NULL, cpus };
-	else if (!strcmp(name, "hw.pagesize"))
+	else if (!strcmp(name, "hw.nperflevels"))
+		*v = (struct value){ I32, NULL, 1 };
+	else if (!strcmp(name, "kern.secure_kernel") || !strcmp(name, "sysctl.proc_translated") ||
+	         !strcmp(name, "security.mac.lockdown_mode_state") || !strcmp(name, "kern.tcsm_available"))
+		*v = (struct value){ I32, NULL, 0 };
+	else if (!strcmp(name, "kern.memorystatus_vm_pressure_level"))
+		*v = (struct value){ I32, NULL, 1 }; // normal
+	else if (!strcmp(name, "machdep.cpu.brand_string")) {
+		static char brand[128];
+		char line[256];
+		FILE *f = fopen("/proc/cpuinfo", "r");
+
+		snprintf(brand, sizeof(brand), "pdlinux");
+		while (f && fgets(line, sizeof(line), f))
+			if (!strncmp(line, "model name", 10) && strchr(line, ':')) {
+				snprintf(brand, sizeof(brand), "%s", strchr(line, ':') + 2);
+				brand[strcspn(brand, "\n")] = 0;
+				break;
+			}
+		if (f)
+			fclose(f);
+		*v = (struct value){ STR, brand, 0 };
+	} else if (!strcmp(name, "hw.pagesize"))
 		*v = (struct value){ I32, NULL, PD_PAGE_SIZE };
 	else if (!strcmp(name, "hw.memsize"))
 		*v = (struct value){ I64, NULL, mem };
