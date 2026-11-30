@@ -243,6 +243,27 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 
 #define VM_FLAGS_OVERWRITE 0x4000
 
+// the protection the mapping at address has now, PROT_ bits
+static int mapped_prot(uint64_t address)
+{
+	char line[512];
+	int prot = PROT_READ | PROT_WRITE;
+	FILE *f = fopen("/proc/self/maps", "r");
+
+	while (f && fgets(line, sizeof(line), f)) {
+		unsigned long lo, hi;
+		char perm[8];
+
+		if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) == 3 && address >= lo && address < hi) {
+			prot = (perm[0] == 'r' ? PROT_READ : 0) | (perm[1] == 'w' ? PROT_WRITE : 0) | (perm[2] == 'x' ? PROT_EXEC : 0);
+			break;
+		}
+	}
+	if (f)
+		fclose(f);
+	return prot;
+}
+
 int memobj_remap(uint64_t source, uint64_t *address, uint64_t size, int flags, int copy)
 {
 	int anywhere = flags & VM_FLAGS_ANYWHERE;
@@ -269,6 +290,10 @@ int memobj_remap(uint64_t source, uint64_t *address, uint64_t size, int flags, i
 	if (q < 0 && q > -4096)
 		return q == -ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
 	memcpy((void *)q, (const void *)source, (size_t)size);
+	// the copy has the protection of what it copies: V8 remaps its builtins, which run from the new place
+	int prot = mapped_prot(source);
+	if (prot != (PROT_READ | PROT_WRITE))
+		pd_mprotect((void *)q, (size_t)size, prot);
 	*address = (uint64_t)q;
 	return 0;
 }
