@@ -21,3 +21,11 @@ licences and credits listed in PureDarwin's own NOTICE. Among them:
 The TextMate runner fetches the official TextMate 2.0.23 release
 (https://github.com/textmate/textmate, GPL-3.0) at build time and runs it as
 it is. No TextMate code is part of this repository.
+
+Some of pdlinux's ideas come from brackish (https://github.com/LilithSemi/brackish,
+Apache-2.0), a ptrace-based runtime for Darwin programs on Linux: lookups
+confined to the root with openat2 and RESOLVE_IN_ROOT (src/rootpath.c), a
+sandboxed launch on user namespaces and an overlay root (nix/bundle.nix), and
+the checking of compiled sandbox profiles (src/sandbox.c), whose rule decoding
+follows brackish's lib/brackish/sandbox_profile.zig. pdlinux's code is its own,
+written in C.

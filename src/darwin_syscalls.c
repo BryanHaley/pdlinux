@@ -33,6 +33,7 @@
 #include "attrlist.h"
 #include "darwin_syscalls.h"
 #include "rootpath.h"
+#include "sandbox.h"
 #include "foreign.h"
 #include "memobj.h"
 #include "drm.h"
@@ -484,6 +485,7 @@ static long darwin_fork(void)
 }
 
 static long darwin_execve(const char *path, char **argv, char **envp);
+static const char *sb_guest(long fd, const char *path, int nofollow, char *out, size_t size);
 static const char *chdir_path(const char *path, char *buf, size_t size);
 static const char *rooted(const char *path, char *buf, size_t size);
 
@@ -1738,6 +1740,13 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	self[sl] = 0;
 	if (!strcmp(path, "/usr/libexec/pdlinux-open-url"))
 		return host_open_url(argv);
+	if (sandbox_active()) {
+		char g[4096];
+		const char *gp = sb_guest(-2, path, 0, g, sizeof(g));
+		long denied = gp ? sandbox_check_path(SB_PROCESS_EXEC, gp) : 0;
+		if (denied)
+			return denied;
+	}
 	const char *target = rooted(path, buf, sizeof(buf));
 	if (access(target, X_OK) != 0)
 		return -errno;
@@ -1749,15 +1758,26 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	// the task's Mach names survive the exec: the new image rejoins its broker task
 	char task[16];
 	snprintf(task, sizeof(task), "%u", machc_task());
-	char **nargv = calloc((size_t)argc + 7, sizeof(char *));
-	nargv[0] = self;
-	nargv[1] = "--task";
-	nargv[2] = task;
-	nargv[3] = "--argv0";
-	nargv[4] = argc > 0 ? argv[0] : (char *)path;
-	nargv[5] = (char *)target;
+	char **nargv = calloc((size_t)argc + 9, sizeof(char *));
+	int at = 0;
+	nargv[at++] = self;
+	// a sandboxed program's profile goes on with it, read by the new loader before anything runs
+	char sbfd[16];
+	int sfd = sandbox_export_fd();
+	if (sandbox_active() && sfd < 0)
+		return -ENOMEM;
+	if (sfd >= 0) {
+		snprintf(sbfd, sizeof(sbfd), "%d", sfd);
+		nargv[at++] = "--sandbox-fd";
+		nargv[at++] = sbfd;
+	}
+	nargv[at++] = "--task";
+	nargv[at++] = task;
+	nargv[at++] = "--argv0";
+	nargv[at++] = argc > 0 ? argv[0] : (char *)path;
+	nargv[at++] = (char *)target;
 	for (int k = 1; k < argc; k++)
-		nargv[5 + k] = argv[k];
+		nargv[at++] = argv[k];
 	// what the loader itself needs stays in the environment, whatever the program passes on
 	static const char *const keep[] = { "PDLINUX_ROOT", "PDLINUX_ROOTLESS", "PDLINUX_HOST_ALLOW", "XDG_RUNTIME_DIR" };
 	int envc = 0;
@@ -1782,6 +1802,8 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 		}
 	}
 	long r = raw(SYS_execve, (long)self, (long)nargv, (long)nenv, 0, 0, 0);
+	if (sfd >= 0)
+		close(sfd);
 	free(nargv);
 	free(nenv);
 	return r;
@@ -1944,11 +1966,159 @@ static long chown_at(int fd, const char *path, long uid, long gid, int flags)
 	return r == -1 ? -errno : r;
 }
 
+// ---- sandbox_init profiles: the guest's path, links resolved, is what a rule names ----
+
+// the canonical guest path a call names: the directory's links resolved, the last component's too unless nofollow
+static const char *sb_guest(long fd, const char *path, int nofollow, char *out, size_t size)
+{
+	char hbuf[4096], abs[4096], real[4096], dir[4096];
+	long dfd;
+
+	if (!path)
+		return NULL;
+	rooted_nofollow = nofollow;
+	const char *h = rooted_at(fd, path, hbuf, sizeof(hbuf), &dfd);
+	rooted_nofollow = 0;
+	if (h[0] != '/') {
+		char cwd[4096];
+		if (dfd != AT_FDCWD) {
+			char link[48];
+			ssize_t n;
+			snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)dfd);
+			n = readlink(link, cwd, sizeof(cwd) - 1);
+			cwd[n > 0 ? n : 0] = 0;
+		} else if (!getcwd(cwd, sizeof(cwd)))
+			cwd[0] = 0;
+		snprintf(abs, sizeof(abs), "%s/%s", cwd, h);
+		h = abs;
+	}
+	if (!nofollow && realpath(h, real))
+		return guest_path(real, out, size);
+	// a file still to be made, or the link itself: its directory resolved and its own name
+	const char *slash = strrchr(h, '/');
+	size_t dl = (size_t)(slash - h);
+	if (dl < sizeof(dir)) {
+		memcpy(dir, h, dl);
+		dir[dl] = 0;
+		if (realpath(dl ? dir : "/", real) && strlen(real) + strlen(slash) < sizeof(real)) {
+			strcat(real, slash);
+			return guest_path(real, out, size);
+		}
+	}
+	return guest_path(h, out, size);
+}
+
+// the host's /dev is the guest's /dev, not a file of the Linux volume
+static const char *sb_dev(const char *p)
+{
+	return p && !strncmp(p, LINUX_VOLUME "/dev/", sizeof(LINUX_VOLUME) + 4) ? p + sizeof(LINUX_VOLUME) - 1 : p;
+}
+
+static long sb_file(long fd, long path, int nofollow, uint32_t ops)
+{
+	char g[4096];
+	const char *p = sb_dev(sb_guest(fd, (const char *)path, nofollow, g, sizeof(g)));
+
+	return p ? sandbox_check_path(ops, p) : 0;
+}
+
+// Darwin's open flags as operations: reading, writing, truncating and making the file
+static long sb_open(long fd, long path, long flags)
+{
+	char g[4096], hbuf[4096];
+	long dfd;
+	uint32_t ops = 0;
+	int acc = (int)(flags & 3);
+
+	if (acc != 1)
+		ops |= SB_READ_DATA;
+	if (acc != 0 || (flags & 0x400))
+		ops |= SB_WRITE_DATA;
+	if (flags & 0x200) {
+		const char *h = rooted_at(fd, (const char *)path, hbuf, sizeof(hbuf), &dfd);
+		if (faccessat((int)dfd, h, F_OK, 0) != 0)
+			ops |= SB_WRITE_CREATE;
+	}
+	const char *p = sb_dev(sb_guest(fd, (const char *)path, 0, g, sizeof(g)));
+	return p ? sandbox_check_path(ops, p) : 0;
+}
+
+// a socket address: Darwin's sockaddr has its length first and a one-byte family
+static long sb_net(uint32_t ops, const uint8_t *sa, uint32_t len)
+{
+	char g[4096], name[110];
+
+	if (!sa || len < 2)
+		return 0;
+	switch (sa[1]) {
+	case 2: return sandbox_check_net(ops, 1, len >= 8 && sa[4] == 127, NULL);
+	case 30: {
+		static const uint8_t lo[16] = { [15] = 1 };
+		int loop = len >= 24 && (!memcmp(sa + 8, lo, 16) || (!memcmp(sa + 8, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) && sa[20] == 127));
+		return sandbox_check_net(ops, 1, loop, NULL);
+	}
+	case 1: {
+		size_t n = len > 2 ? len - 2 : 0;
+		if (n >= sizeof(name))
+			n = sizeof(name) - 1;
+		memcpy(name, sa + 2, n);
+		name[n] = 0;
+		const char *p = name[0] ? sb_guest(AT_FDCWD, name, 1, g, sizeof(g)) : NULL;
+		return sandbox_check_net(ops, 0, 0, p ? p : name);
+	}
+	default: return 0;
+	}
+}
+
+// the calls a profile can refuse, checked before they run
+static long sb_precheck(long number, long *a)
+{
+	long r;
+
+	switch (number) {
+	case 5: case 398: return sb_open(-2, a[0], a[1]);
+	case 463: case 464: return sb_open(a[0], a[1], a[2]);
+	case 441: return sb_open(-2, a[0], a[3]);
+	case 338: case 33: case 220: return sb_file(-2, a[0], 0, SB_READ_METADATA);
+	case 340: case 58: return sb_file(-2, a[0], 1, SB_READ_METADATA);
+	case 470: return sb_file(a[0], a[1], (a[3] & 0x20) != 0, SB_READ_METADATA);
+	case 466: return sb_file(a[0], a[1], 0, SB_READ_METADATA);
+	case 473: return sb_file(a[0], a[1], 1, SB_READ_METADATA);
+	case 10: case 137: return sb_file(-2, a[0], 1, SB_WRITE_UNLINK);
+	case 472: return sb_file(a[0], a[1], 1, SB_WRITE_UNLINK);
+	case 136: case 14: case 132: return sb_file(-2, a[0], 1, SB_WRITE_CREATE);
+	case 475: return sb_file(a[0], a[1], 1, SB_WRITE_CREATE);
+	case 57: return sb_file(-2, a[1], 1, SB_WRITE_CREATE);
+	case 474: return sb_file(a[1], a[2], 1, SB_WRITE_CREATE);
+	case 9: return sb_file(-2, a[1], 1, SB_WRITE_CREATE);
+	case 471: return sb_file(a[2], a[3], 1, SB_WRITE_CREATE);
+	case 128:
+		r = sb_file(-2, a[0], 1, SB_WRITE_UNLINK);
+		return r ? r : sb_file(-2, a[1], 1, SB_WRITE_CREATE);
+	case 465:
+		r = sb_file(a[0], a[1], 1, SB_WRITE_UNLINK);
+		return r ? r : sb_file(a[2], a[3], 1, SB_WRITE_CREATE);
+	case 15: case 16: case 138: case 221: return sb_file(-2, a[0], 0, SB_WRITE_ATTR);
+	case 364: return sb_file(-2, a[0], 1, SB_WRITE_ATTR);
+	case 467: case 468: return sb_file(a[0], a[1], 0, SB_WRITE_ATTR);
+	case 200: return sb_file(-2, a[0], 0, SB_WRITE_DATA);
+	case 98: case 409: return sb_net(SB_NET_OUTBOUND, (const uint8_t *)a[1], (uint32_t)a[2]);
+	case 104: return sb_net(SB_NET_INBOUND, (const uint8_t *)a[1], (uint32_t)a[2]);
+	case 133: case 413: return a[4] ? sb_net(SB_NET_OUTBOUND, (const uint8_t *)a[4], (uint32_t)a[5]) : 0;
+	default: return 0;
+	}
+}
+
 static long unix_call(long number, long *a, ucontext_t *uc)
 {
 	char buf[4096];
 
 	(void)uc;
+	if (sandbox_active()) {
+		long denied = sb_precheck(number, a);
+		if (denied)
+			return denied;
+	}
 	switch (number) {
 	case 1: // exit
 		raw(SYS_exit_group, a[0], 0, 0, 0, 0, 0);
@@ -2467,6 +2637,11 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		}
 		if (policy && !strcmp(policy, "Quarantine"))
 			return 0;
+		// sandbox_init: libsandbox hands over the compiled profile, { address, size }
+		if (policy && !strcmp(policy, "Sandbox") && (int)a[1] == 0) {
+			const uint64_t *args = (const uint64_t *)a[2];
+			return args ? sandbox_load((const void *)(uintptr_t)args[0], (size_t)args[1]) : -EINVAL;
+		}
 		return -ENOSYS;
 	}
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read

@@ -19,6 +19,7 @@
 #include "machd.h"
 #include "vmmap.h"
 #include "darwin_syscalls.h"
+#include "sandbox.h"
 
 // the Mach-O file format, as it is laid out on disk
 #define MH_MAGIC_64 0xfeedfacfu
@@ -281,6 +282,9 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 	ssize_t n = read(fd, head, sizeof(head) - 1);
 	close(fd);
 	if (n >= 4 && !memcmp(head, "\177ELF", 4)) {
+		// a Linux program would be out of a sandbox profile's reach
+		if (sandbox_active())
+			die("a sandboxed program cannot run a Linux program", path);
 		execve(path, argv, envp);
 		die("cannot run the Linux program", path);
 	}
@@ -312,9 +316,16 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 		pdlinux_root_lookup(interp, rooted_interp, sizeof(rooted_interp));
 	else
 		snprintf(rooted_interp, sizeof(rooted_interp), "%s", interp);
-	char **nargv = calloc((size_t)argc + 6, sizeof(char *));
+	char **nargv = calloc((size_t)argc + 8, sizeof(char *));
 	int i = 0;
 	nargv[i++] = self;
+	char sbfd[16];
+	int sfd = sandbox_export_fd();
+	if (sfd >= 0) {
+		snprintf(sbfd, sizeof(sbfd), "%d", sfd);
+		nargv[i++] = "--sandbox-fd";
+		nargv[i++] = sbfd;
+	}
 	nargv[i++] = "--argv0";
 	nargv[i++] = interp;
 	nargv[i++] = rooted_interp;
@@ -355,6 +366,12 @@ int main(int argc, char **argv, char **envp)
 		envp = environ;
 		argv += 1;
 		argc -= 1;
+	}
+	// --sandbox-fd N: the profile a sandboxed program had before its exec, in force before anything of the new one runs
+	if (argc >= 4 && !strcmp(argv[1], "--sandbox-fd")) {
+		sandbox_import_fd(atoi(argv[2]));
+		argv += 2;
+		argc -= 2;
 	}
 	// --pid1 PROGRAM: this process plays pid 1 for itself and everything it starts
 	if (argc >= 3 && !strcmp(argv[1], "--pid1")) {
