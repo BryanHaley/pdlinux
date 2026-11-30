@@ -72,6 +72,59 @@ int memobj_create(uint64_t size, uint32_t *name)
 	return 0;
 }
 
+// an entry for memory already mapped from an entry (Chromium makes a read-only entry of a shared region this way):
+// a second name for the same file, so both see the same pages
+int memobj_share(uint64_t address, uint64_t size, uint32_t *name)
+{
+	char line[512], prefix[96], src[96], dst[96];
+	uint32_t id, n;
+	int found = 0, kr;
+	FILE *f = fopen("/proc/self/maps", "r");
+
+	if (!f)
+		return KERN_INVALID_ARGUMENT;
+	if (entry_path(prefix, sizeof(prefix), 0) != 0) {
+		fclose(f);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	prefix[strlen(prefix) - 1] = 0; // the port number is the end of the name
+	while (!found && fgets(line, sizeof(line), f)) {
+		unsigned long lo, hi, off;
+		int at = 0;
+
+		if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %n", &lo, &hi, &off, &at) < 3 || at == 0)
+			continue;
+		if (address < lo || address + size > hi || off + (address - lo) != 0)
+			continue;
+		line[strcspn(line, "\n")] = 0;
+		char *path = line + at;
+		char *deleted = strstr(path, " (deleted)");
+		if (deleted)
+			*deleted = 0;
+		if (strncmp(path, prefix, strlen(prefix)) != 0)
+			continue;
+		snprintf(src, sizeof(src), "%s", path);
+		found = 1;
+	}
+	fclose(f);
+	if (!found)
+		return KERN_INVALID_ARGUMENT;
+	if ((kr = machc_alloc(1, &n)) != 0)
+		return kr;
+	if ((kr = machc_port_id(n, &id)) != 0 || entry_path(dst, sizeof(dst), id) != 0) {
+		machc_destruct(n, 1);
+		return kr ? kr : KERN_RESOURCE_SHORTAGE;
+	}
+	unlink(dst);
+	if (link(src, dst) != 0) {
+		machc_destruct(n, 1);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	machc_mod_refs(n, 1, -1);
+	*name = n;
+	return 0;
+}
+
 // a memfd of the size made a dma-buf by udmabuf: system memory the CPU maps and the GPU imports
 static int make_dmabuf(uint64_t size)
 {

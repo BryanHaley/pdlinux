@@ -505,12 +505,16 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		uint32_t name = 0;
 		int kr;
 
+		uint64_t offset;
+
 		memcpy(&size, b, 8);
+		memcpy(&offset, b + 8, 8);
 		memcpy(&permission, b + 16, 4);
-		if (!(permission & 0x20000)) // MAP_MEM_NAMED_CREATE: entries of existing memory are not made here
-			return reply_simple(buf, &copy, 46);
-		// 0x40000000 is ours: the pages are a dma-buf, for an IOSurface the GPU works in
-		kr = (permission & 0x40000000) ? memobj_create_gpu(size, &name) : memobj_create(size, &name);
+		if (!(permission & 0x20000)) { // not MAP_MEM_NAMED_CREATE: an entry for memory this task has mapped, at offset
+			size = (size + 4095) & ~4095ull;
+			kr = memobj_share(offset, size, &name);
+		} else // 0x40000000 is ours: the pages are a dma-buf, for an IOSurface the GPU works in
+			kr = (permission & 0x40000000) ? memobj_create_gpu(size, &name) : memobj_create(size, &name);
 		if (kr != 0)
 			return reply_simple(buf, &copy, kr);
 		struct __attribute__((packed)) {

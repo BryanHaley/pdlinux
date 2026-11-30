@@ -8,6 +8,8 @@
 
 // a new entry of size bytes: the name of a send right to it, or a Mach error
 int memobj_create(uint64_t size, uint32_t *name);
+// a new entry for pages this process has mapped from an entry, from the start of that entry: the same pages
+int memobj_share(uint64_t address, uint64_t size, uint32_t *name);
 // a new entry whose pages are a dma-buf (one the GPU can use, from /dev/udmabuf): the same, or a Mach error, KERN_NOT_SUPPORTED when
 // the host has no udmabuf
 int memobj_create_gpu(uint64_t size, uint32_t *name);
