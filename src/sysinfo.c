@@ -96,6 +96,10 @@ static int lookup(const char *name, struct value *v)
 		*v = (struct value){ STR, "Darwin Kernel Version 25.5.0: pdlinux on Linux", 0 };
 	else if (!strcmp(name, "kern.argmax"))
 		*v = (struct value){ I32, NULL, 1024 * 1024 };
+	else if (!strcmp(name, "kern.osproductversion"))
+		*v = (struct value){ STR, "26.5", 0 };
+	else if (!strcmp(name, "kern.osproductversionextra"))
+		*v = (struct value){ STR, "", 0 };
 	else if (!strcmp(name, "kern.osversion"))
 		*v = (struct value){ STR, "25F74", 0 };
 	else if (!strcmp(name, "kern.hostname")) {
