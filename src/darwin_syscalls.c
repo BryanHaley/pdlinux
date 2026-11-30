@@ -22,6 +22,7 @@
 #include <linux/futex.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <sys/sem.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
@@ -2130,6 +2131,16 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return 0;
 	case 3: case 396: return raw(SYS_read, a[0], a[1], a[2], 0, 0, 0);
 	case 4: case 397: return raw(SYS_write, a[0], a[1], a[2], 0, 0, 0);
+	// System V semaphores: the same flags and sembuf as Linux, only the semctl commands are numbered differently
+	case 255: return raw(SYS_semget, a[0], a[1], a[2], 0, 0, 0);
+	case 256: return raw(SYS_semop, a[0], a[1], a[2], 0, 0, 0);
+	case 254: {
+		static const int cmd[] = { [0] = IPC_RMID, [3] = GETNCNT, [4] = GETPID, [5] = GETVAL, [6] = GETALL, [7] = GETZCNT, [8] = SETVAL, [9] = SETALL };
+		// IPC_SET and IPC_STAT take a semid_ds laid out differently: not translated
+		if (a[2] >= sizeof(cmd) / sizeof(cmd[0]) || (a[2] != 0 && !cmd[a[2]]))
+			return -EINVAL;
+		return raw(SYS_semctl, a[0], a[1], cmd[a[2]], a[3], 0, 0);
+	}
 	case 266: case 267: { // shm_open, shm_unlink: a file under /dev/shm, the name made flat
 		char shm[300];
 		const char *n = (const char *)a[0];
@@ -2438,7 +2449,12 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 520: case 521: // terminate_with_payload, abort_with_payload: the reason string is in the payload
 		if (getenv("PDLINUX_TRACE_ABORT"))
 			abort_report(uc);
-		pd_log("pdlinux: the program aborted (namespace %ld, code 0x%lx)\n", a[1], a[2]);
+		// abort_with_payload(namespace, code, payload, size, reason, flags), terminate_with_payload has the pid first
+		{
+			int o = number == 520;
+			const char *why = (const char *)a[4 + o];
+			pd_log("pdlinux: the program aborted (namespace %ld, code 0x%lx)%s%.200s\n", a[o], a[1 + o], why ? ": " : "", why ? why : "");
+		}
 		raw(SYS_exit_group, 134, 0, 0, 0, 0, 0);
 		return 0;
 	case 46: return darwin_sigaction((int)a[0], (const void *)a[1], (void *)a[2]);
