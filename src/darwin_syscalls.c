@@ -450,14 +450,27 @@ int rootless(void)
 	return on;
 }
 
+// rootless, the host user is Darwin's root unless PDLINUX_GUEST_UID and PDLINUX_GUEST_GID name an ordinary user,
+// for programs that refuse to run as root
+static long guest_id(const char *name)
+{
+	const char *v = getenv(name);
+	return v && *v ? strtol(v, NULL, 10) : 0;
+}
+
+int rootless_session(void)
+{
+	return rootless();
+}
+
 long uid_out(long uid)
 {
-	return rootless() && uid == (long)getuid() ? 0 : uid;
+	return rootless() && uid == (long)getuid() ? guest_id("PDLINUX_GUEST_UID") : uid;
 }
 
 long gid_out(long gid)
 {
-	return rootless() && gid == (long)getgid() ? 0 : gid;
+	return rootless() && gid == (long)getgid() ? guest_id("PDLINUX_GUEST_GID") : gid;
 }
 
 // a fork as the kernel would make it: Linux clears syscall user dispatch in the child, so it is switched back on
@@ -810,6 +823,116 @@ static void mount_fixup(char *out, int linux_volume)
 	} else
 		flags |= 0x1000 | 0x4000;
 	memcpy(out + 64, &flags, 4);
+}
+
+// getattrlist with volume attributes, for the volume that holds host: the common attributes a volume query may
+// ask for, then the volume group, its strings after the fixed part. The root is "PureDarwin" at /, the host's
+// filesystem "Linux" at the Linux volume
+static long getattrlist_volume(const char *host, int fd, const void *attrlist, void *buf, size_t size)
+{
+	struct { uint16_t count, reserved; uint32_t common, vol, dir, file, fork; } al;
+	uint8_t sf[2168], out[4096];
+	char host_path[4096];
+
+	memcpy(&al, attrlist, sizeof(al));
+	// ATTR_VOL_INFO must be there, the common group limited to what a volume has here, no file or directory groups
+	if (!(al.vol & 0x80000000u) || al.dir || al.file || al.fork || (al.common & ~0x8000000fu))
+		return -EINVAL;
+	long r = darwin_statfs64(host, host ? -1 : fd, sf);
+	if (r != 0)
+		return r;
+	int linux_volume = 0;
+	if (host)
+		linux_volume = on_linux_volume(host);
+	else {
+		char link[64];
+		snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+		ssize_t n = readlink(link, host_path, sizeof(host_path) - 1);
+		linux_volume = n > 0 && (host_path[n] = 0, on_linux_volume(host_path));
+	}
+	mount_fixup((char *)sf, linux_volume);
+	uint32_t bsize, iosize, fsid[2], mflags;
+	uint64_t blocks, bfree, bavail, files, ffree;
+	memcpy(&bsize, sf, 4);
+	memcpy(&iosize, sf + 4, 4);
+	memcpy(&blocks, sf + 8, 8);
+	memcpy(&bfree, sf + 16, 8);
+	memcpy(&bavail, sf + 24, 8);
+	memcpy(&files, sf + 32, 8);
+	memcpy(&ffree, sf + 40, 8);
+	memcpy(fsid, sf + 48, 8);
+	memcpy(&mflags, sf + 64, 4);
+	const char *mountpoint = linux_volume ? LINUX_VOLUME : "/", *name = linux_volume ? "Linux" : "PureDarwin";
+	const char *device = (const char *)sf + 1112;
+
+	uint32_t vol = al.vol & 0xf007ffffu, common = al.common;
+	uint32_t *w = (uint32_t *)out, *length = w++;
+	struct { uint32_t *ref; const char *text; } strs[4];
+	int nstr = 0;
+	memset(out, 0, sizeof(out));
+	if (common & 0x80000000u) { // ATTR_CMN_RETURNED_ATTRS
+		*w++ = common, *w++ = vol, *w++ = 0, *w++ = 0, *w++ = 0;
+	}
+	if (common & 0x1) { // ATTR_CMN_NAME
+		strs[nstr].ref = w, strs[nstr++].text = name;
+		w += 2;
+	}
+	if (common & 0x2) // ATTR_CMN_DEVID
+		*w++ = fsid[0];
+	if (common & 0x4) // ATTR_CMN_FSID
+		*w++ = fsid[0], *w++ = fsid[1];
+	if (common & 0x8) // ATTR_CMN_OBJTYPE: VDIR
+		*w++ = 2;
+	uint64_t b = bsize;
+#define PUT64(v) do { uint64_t _v = (v); memcpy(w, &_v, 8); w += 2; } while (0)
+	if (vol & 0x1) *w++ = 0;                    // FSTYPE
+	if (vol & 0x2) *w++ = 0;                    // SIGNATURE
+	if (vol & 0x4) PUT64(blocks * b);           // SIZE
+	if (vol & 0x8) PUT64(bfree * b);            // SPACEFREE
+	if (vol & 0x10) PUT64(bavail * b);          // SPACEAVAIL
+	if (vol & 0x20) PUT64(b);                   // MINALLOCATION
+	if (vol & 0x40) PUT64(b);                   // ALLOCATIONCLUMP
+	if (vol & 0x80) *w++ = iosize ? iosize : bsize; // IOBLOCKSIZE
+	if (vol & 0x100) *w++ = (uint32_t)(files - ffree); // OBJCOUNT
+	if (vol & 0x200) *w++ = (uint32_t)(files - ffree); // FILECOUNT
+	if (vol & 0x400) *w++ = 0;                  // DIRCOUNT
+	if (vol & 0x800) *w++ = (uint32_t)files;    // MAXOBJCOUNT
+	if (vol & 0x1000) { strs[nstr].ref = w, strs[nstr++].text = mountpoint; w += 2; } // MOUNTPOINT
+	if (vol & 0x2000) { strs[nstr].ref = w, strs[nstr++].text = name; w += 2; }       // NAME
+	if (vol & 0x4000) *w++ = mflags;            // MOUNTFLAGS
+	if (vol & 0x8000) { strs[nstr].ref = w, strs[nstr++].text = device; w += 2; }     // MOUNTEDDEVICE
+	if (vol & 0x10000) PUT64(0);                // ENCODINGSUSED
+	if (vol & 0x20000) {                        // CAPABILITIES: format then interfaces, both valid masks after
+		// persistent ids, symbolic and hard links, case sensitive and preserving, fast statfs, 2TB files
+		uint32_t fmt = 0x1 | 0x2 | 0x4 | 0x100 | 0x200 | 0x400 | 0x800;
+		uint32_t caps[8] = { fmt, 0, 0, 0, 0xffffffffu, 0xffffffffu, 0, 0 };
+		memcpy(w, caps, 32);
+		w += 8;
+	}
+	if (vol & 0x40000) { memcpy(w, fsid, 8); w += 4; } // UUID, 16 bytes from the fsid
+	if (vol & 0x10000000) PUT64(blocks * b);    // QUOTA_SIZE
+	if (vol & 0x20000000) PUT64(0);             // RESERVED_SIZE
+	if (vol & 0x40000000) {                     // ATTRIBUTES: valid then native, five words each
+		uint32_t va[10] = { 0x8000000fu, 0xf007ffffu, 0, 0, 0, 0x8000000fu, 0xf007ffffu, 0, 0, 0 };
+		memcpy(w, va, 40);
+		w += 10;
+	}
+#undef PUT64
+	for (int i = 0; i < nstr; i++) {
+		size_t n = strlen(strs[i].text) + 1;
+		if ((uint8_t *)w + n > out + sizeof(out))
+			return -ENOMEM;
+		strs[i].ref[0] = (uint32_t)((uint8_t *)w - (uint8_t *)strs[i].ref);
+		strs[i].ref[1] = (uint32_t)n;
+		memcpy(w, strs[i].text, n);
+		w = (uint32_t *)((uint8_t *)w + ((n + 3) & ~(size_t)3));
+	}
+	size_t len = (uint8_t *)w - out;
+	*length = (uint32_t)len;
+	if (len > size)
+		return -ERANGE;
+	memcpy(buf, out, len);
+	return 0;
 }
 
 // getfsstat64(buf, bufsize): the PureDarwin root and the Linux volume, 2168 bytes each
@@ -2139,7 +2262,9 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		// IPC_SET and IPC_STAT take a semid_ds laid out differently: not translated
 		if (a[2] >= sizeof(cmd) / sizeof(cmd[0]) || (a[2] != 0 && !cmd[a[2]]))
 			return -EINVAL;
-		return raw(SYS_semctl, a[0], a[1], cmd[a[2]], a[3], 0, 0);
+		long r = raw(SYS_semctl, a[0], a[1], cmd[a[2]], a[3], 0, 0);
+		// the last process to operate is a host pid, the program knows its Darwin one
+		return a[2] == 4 && r > 0 ? pid_out(r) : r;
 	}
 	case 266: case 267: { // shm_open, shm_unlink: a file under /dev/shm, the name made flat
 		char shm[300];
@@ -2286,7 +2411,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 220: { // getattrlist: the name is the guest's last component, the host's root is "Linux" on the volume
 		const char *guest = (const char *)a[0], *slash = guest ? strrchr(guest, '/') : NULL;
 		const char *name = guest && guest[0] == '/' && slash && slash[1] && strcmp(slash + 1, ".") && strcmp(slash + 1, "..") ? slash + 1 : NULL;
-		return darwin_getattrlist_named(-1, rooted(guest, buf, sizeof(buf)), name, (const void *)a[1], (void *)a[2], a[3], a[4]);
+		const char *host = rooted(guest, buf, sizeof(buf));
+		if (a[1] && ((const uint32_t *)a[1])[2])
+			return getattrlist_volume(host, -1, (const void *)a[1], (void *)a[2], a[3]);
+		return darwin_getattrlist_named(-1, host, name, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	}
 	case 221: return darwin_setattrlist(-1, AT_FDCWD, rooted((const char *)a[0], buf, sizeof(buf)), (const void *)a[1], (const void *)a[2], a[3], a[4]);
 	case 222: return darwin_setattrlist((int)a[0], 0, NULL, (const void *)a[1], (const void *)a[2], a[3], a[4]);
@@ -2295,7 +2423,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		const char *ap = rooted_at(a[0], (const char *)a[1], buf, sizeof(buf), &afd);
 		return darwin_setattrlist(-1, (int)afd, ap, (const void *)a[2], (const void *)a[3], a[4], a[5]);
 	}
-	case 228: return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
+	case 228:
+		if (a[1] && ((const uint32_t *)a[1])[2])
+			return getattrlist_volume(NULL, (int)a[0], (const void *)a[1], (void *)a[2], a[3]);
+		return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 461: return darwin_getattrlistbulk((int)a[0], (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
 	// the guarded descriptor calls: the guard is not checked, the call is the plain one

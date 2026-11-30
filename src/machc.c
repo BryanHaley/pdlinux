@@ -24,6 +24,7 @@
 
 long uid_out(long uid);
 long gid_out(long gid);
+int rootless_session(void);
 
 // the task this process is in the broker, 0 until the first Mach call; a forked child starts a task of its own
 static uint32_t task_id, parent_task, exec_task, own_dpid;
@@ -395,8 +396,9 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 		text[n] = 0;
 		pd_log("pdlinux: [%d] send id %d to %x: %s\n", (int)getpid(), h->id, h->remote, text);
 	}
-	w->sender_uid = (uint32_t)uid_out(getuid());
-	w->sender_gid = (uint32_t)gid_out(getgid());
+	// the sender launchd and the daemons see is the session user, root, also for a process that shows itself another user
+	w->sender_uid = (uint32_t)(rootless_session() ? 0 : uid_out(getuid()));
+	w->sender_gid = (uint32_t)(rootless_session() ? 0 : gid_out(getgid()));
 	uint32_t total = (uint32_t)sizeof(*w) + size + ool;
 	struct machd_request rq = { MACHD_SEND, total };
 	struct machd_reply r;
