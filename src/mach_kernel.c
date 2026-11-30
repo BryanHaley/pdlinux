@@ -360,6 +360,34 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->cnt = (uint32_t)n;
 		return MACH_MSG_SUCCESS;
 	}
+	case 3209: { // mach_port_peek(task, name, trailer_type, seqno, trailer_size): KERN_FAILURE for an empty queue
+		const uint32_t *body = (const uint32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
+		uint32_t name = body[0];
+		int q = machc_peek(name);
+		if (q < 0)
+			return reply_simple(buf, &copy, 15);
+		if (q == 0)
+			return reply_simple(buf, &copy, KERN_FAILURE);
+		// the first message's sequence number, size and id are not kept: zeros, with a bare trailer
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			struct ndr_record ndr;
+			int32_t ret;
+			uint32_t seqno, size;
+			int32_t id;
+			uint32_t trailer_count;
+			uint32_t trailer[2];
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSG_TYPE_PORT_SEND_ONCE << 8;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->ndr = ndr;
+		r->trailer_count = 8;
+		r->trailer[1] = 8; // MACH_MSG_TRAILER_FORMAT_0, 8 bytes
+		return MACH_MSG_SUCCESS;
+	}
 	case 3217: { // mach_port_get_attributes(task, name, flavor, count): the receive status, with the queued count
 		const uint32_t *body = (const uint32_t *)((const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record));
 		uint32_t name = body[0], flavor = body[1], want = body[2];
