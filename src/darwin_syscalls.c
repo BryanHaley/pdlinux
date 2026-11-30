@@ -21,6 +21,7 @@
 #include <sys/random.h>
 #include <linux/futex.h>
 #include <sched.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
@@ -2044,18 +2045,22 @@ static long sb_open(long fd, long path, long flags)
 }
 
 // a socket address: Darwin's sockaddr has its length first and a one-byte family
-static long sb_net(uint32_t ops, const uint8_t *sa, uint32_t len)
+static long sb_net(uint32_t ops, long fd, const uint8_t *sa, uint32_t len)
 {
 	char g[4096], name[110];
+	int type = 0;
+	socklen_t tl = sizeof(type);
 
 	if (!sa || len < 2)
 		return 0;
+	getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &tl);
+	int proto = type == SOCK_STREAM ? 6 : type == SOCK_DGRAM ? 17 : 0;
 	switch (sa[1]) {
-	case 2: return sandbox_check_net(ops, 1, len >= 8 && sa[4] == 127, NULL);
+	case 2: return sandbox_check_net(ops, 1, len >= 8 && sa[4] == 127, proto, NULL);
 	case 30: {
 		static const uint8_t lo[16] = { [15] = 1 };
 		int loop = len >= 24 && (!memcmp(sa + 8, lo, 16) || (!memcmp(sa + 8, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) && sa[20] == 127));
-		return sandbox_check_net(ops, 1, loop, NULL);
+		return sandbox_check_net(ops, 1, loop, proto, NULL);
 	}
 	case 1: {
 		size_t n = len > 2 ? len - 2 : 0;
@@ -2064,7 +2069,7 @@ static long sb_net(uint32_t ops, const uint8_t *sa, uint32_t len)
 		memcpy(name, sa + 2, n);
 		name[n] = 0;
 		const char *p = name[0] ? sb_guest(AT_FDCWD, name, 1, g, sizeof(g)) : NULL;
-		return sandbox_check_net(ops, 0, 0, p ? p : name);
+		return sandbox_check_net(ops, 0, 0, 0, p ? p : name);
 	}
 	default: return 0;
 	}
@@ -2102,9 +2107,9 @@ static long sb_precheck(long number, long *a)
 	case 364: return sb_file(-2, a[0], 1, SB_WRITE_ATTR);
 	case 467: case 468: return sb_file(a[0], a[1], 0, SB_WRITE_ATTR);
 	case 200: return sb_file(-2, a[0], 0, SB_WRITE_DATA);
-	case 98: case 409: return sb_net(SB_NET_OUTBOUND, (const uint8_t *)a[1], (uint32_t)a[2]);
-	case 104: return sb_net(SB_NET_INBOUND, (const uint8_t *)a[1], (uint32_t)a[2]);
-	case 133: case 413: return a[4] ? sb_net(SB_NET_OUTBOUND, (const uint8_t *)a[4], (uint32_t)a[5]) : 0;
+	case 98: case 409: return sb_net(SB_NET_OUTBOUND, a[0], (const uint8_t *)a[1], (uint32_t)a[2]);
+	case 104: return sb_net(SB_NET_INBOUND, a[0], (const uint8_t *)a[1], (uint32_t)a[2]);
+	case 133: case 413: return a[4] ? sb_net(SB_NET_OUTBOUND, a[0], (const uint8_t *)a[4], (uint32_t)a[5]) : 0;
 	default: return 0;
 	}
 }
@@ -2642,6 +2647,19 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			const uint64_t *args = (const uint64_t *)a[2];
 			return args ? sandbox_load((const void *)(uintptr_t)args[0], (size_t)args[1]) : -EINVAL;
 		}
+		// sandbox_check: { &answer, pid, operation, filter type, name, flags }, the answer 1 for refused
+		if (policy && !strcmp(policy, "Sandbox") && (int)a[1] == 2) {
+			const uint64_t *w = (const uint64_t *)a[2];
+			if (!w || !w[0])
+				return -EINVAL;
+			int pid = (int)w[1];
+			long host = pid == 0 ? 0 : pid_in(pid);
+			return sandbox_query(host == getpid() ? 0 : (int)host, (const char *)(uintptr_t)w[2], (int)w[3],
+			                     (const char *)(uintptr_t)w[4], (uint32_t)w[5], (uint64_t *)(uintptr_t)w[0]);
+		}
+		// the container path of a process: none here
+		if (policy && !strcmp(policy, "Sandbox") && (int)a[1] == 4)
+			return -ENOENT;
 		return -ENOSYS;
 	}
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read

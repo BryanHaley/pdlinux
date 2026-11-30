@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "darwin_syscalls.h"
@@ -20,12 +21,15 @@
 #define SB_HEADER 24
 #define SB_RULE 16
 
-// versions 2 to 4 add signals, mach-lookup and transport filters: their rules are read, and logged as not enforced here
-#define SB_OP_KNOWN 0x3ff
+// version 2 adds signals, 3 mach-lookup, 4 TCP and UDP filters. Signal rules are read and not enforced here
+#define SB_OP_KNOWN 0xfff
 #define SB_OP_SIGNAL 0x400
-#define SB_OP_MACH_LOOKUP 0x800
 
-enum { F_ANY, F_LITERAL, F_SUBPATH, F_REGEX, F_IP, F_IP_LOCALHOST, F_UNIX_LITERAL, F_LAST_KNOWN = F_UNIX_LITERAL };
+enum {
+	F_ANY, F_LITERAL, F_SUBPATH, F_REGEX, F_IP, F_IP_LOCALHOST, F_UNIX_LITERAL, F_SIGNAL_SELF, F_SIGNAL_SAME_SANDBOX,
+	F_MACH_GLOBAL, F_MACH_LOCAL, F_TCP, F_TCP_LOCALHOST, F_UDP, F_UDP_LOCALHOST, F_XPC_NAME, F_XPC_REGEX,
+	F_LAST_KNOWN = F_XPC_REGEX
+};
 
 struct rule {
 	uint32_t ops;
@@ -35,13 +39,16 @@ struct rule {
 	int re_ok;
 };
 
-static struct {
+struct profile {
 	int active, default_deny;
 	unsigned count;
 	struct rule *rules;
 	void *blob; // the profile as it was given, passed on to an exec
 	size_t size;
-} sb;
+};
+
+static struct profile sb;
+static void publish(void);
 
 static uint32_t word(const uint8_t *p)
 {
@@ -54,18 +61,29 @@ int sandbox_active(void)
 }
 
 // a profile's regex is POSIX extended with Darwin's habits: anchored where it says so
+static int compile_regex(struct rule *r);
+static long parse(struct profile *out, const void *data, size_t size);
+
+long sandbox_load(const void *data, size_t size)
+{
+	if (sb.active)
+		return -EPERM;
+	long r = parse(&sb, data, size);
+	if (r == 0)
+		publish();
+	return r;
+}
+
 static int compile_regex(struct rule *r)
 {
 	r->re_ok = regcomp(&r->re, r->pattern, REG_EXTENDED | REG_NOSUB) == 0;
 	return r->re_ok;
 }
 
-long sandbox_load(const void *data, size_t size)
+static long parse(struct profile *out, const void *data, size_t size)
 {
 	const uint8_t *b = data;
 
-	if (sb.active)
-		return -EPERM;
 	if (!b || size < SB_HEADER || size > 4u << 20 || word(b) != SB_MAGIC)
 		return -EINVAL;
 	uint32_t version = word(b + 4), def = word(b + 8), count = word(b + 12), strings = word(b + 16);
@@ -83,35 +101,38 @@ long sandbox_load(const void *data, size_t size)
 		r->deny = p[4] == 1;
 		r->filter = p[5];
 		uint32_t off = word(p + 8), len = word(p + 12);
+		if ((r->ops & SB_OP_SIGNAL) && out == &sb)
+			pd_log("sandbox: rule %u is about signals, not enforced here\n", i);
 		if (r->ops & ~SB_OP_KNOWN)
 			pd_log("sandbox: rule %u names operations 0x%x not enforced here, they stay allowed\n", i,
 			       r->ops & ~SB_OP_KNOWN);
-		if (r->filter > F_LAST_KNOWN) {
+		if (r->filter > F_LAST_KNOWN || r->filter == F_SIGNAL_SAME_SANDBOX) {
 			pd_log("sandbox: rule %u has filter %d not enforced here, it is skipped\n", i, r->filter);
 			r->ops = 0;
 			continue;
 		}
-		if (r->filter == F_LITERAL || r->filter == F_SUBPATH || r->filter == F_REGEX || r->filter == F_UNIX_LITERAL) {
+		if (r->filter == F_LITERAL || r->filter == F_SUBPATH || r->filter == F_REGEX || r->filter == F_UNIX_LITERAL ||
+		    r->filter == F_MACH_GLOBAL || r->filter == F_MACH_LOCAL || r->filter == F_XPC_NAME || r->filter == F_XPC_REGEX) {
 			if (off >= strings || len >= strings - off || str[off + len] != 0) {
 				free(rules);
 				return -EINVAL;
 			}
 			r->pattern = strndup(str + off, len);
-			if (r->filter == F_REGEX && !compile_regex(r))
+			if ((r->filter == F_REGEX || r->filter == F_XPC_REGEX) && !compile_regex(r))
 				pd_log("sandbox: regex \"%s\" does not compile, its rule matches nothing\n", r->pattern);
 		}
 	}
-	sb.blob = malloc(size);
-	if (!sb.blob) {
+	out->blob = malloc(size);
+	if (!out->blob) {
 		free(rules);
 		return -ENOMEM;
 	}
-	memcpy(sb.blob, data, size);
-	sb.size = size;
-	sb.rules = rules;
-	sb.count = count;
-	sb.default_deny = def == 1;
-	sb.active = 1;
+	memcpy(out->blob, data, size);
+	out->size = size;
+	out->rules = rules;
+	out->count = count;
+	out->default_deny = def == 1;
+	out->active = 1;
 	return 0;
 }
 
@@ -135,12 +156,12 @@ static int path_matches(const struct rule *r, const char *path)
 }
 
 // the operations asked for, all allowed or the call is refused
-static int decide(uint32_t ops, int (*match)(const struct rule *, const void *), const void *subject)
+static int decide_in(const struct profile *pr, uint32_t ops, int (*match)(const struct rule *, const void *), const void *subject)
 {
-	uint32_t allowed = sb.default_deny ? 0 : ops;
+	uint32_t allowed = pr->default_deny ? 0 : ops;
 
-	for (unsigned i = 0; i < sb.count; i++) {
-		const struct rule *r = &sb.rules[i];
+	for (unsigned i = 0; i < pr->count; i++) {
+		const struct rule *r = &pr->rules[i];
 		uint32_t covered = r->ops & ops;
 		if (!covered || !match(r, subject))
 			continue;
@@ -152,9 +173,15 @@ static int decide(uint32_t ops, int (*match)(const struct rule *, const void *),
 	return allowed == ops;
 }
 
+static int decide(uint32_t ops, int (*match)(const struct rule *, const void *), const void *subject)
+{
+	return decide_in(&sb, ops, match, subject);
+}
+
 static int match_path(const struct rule *r, const void *subject)
 {
-	return r->filter != F_IP && r->filter != F_IP_LOCALHOST && r->filter != F_UNIX_LITERAL && path_matches(r, subject);
+	return (r->filter == F_ANY || r->filter == F_LITERAL || r->filter == F_SUBPATH || r->filter == F_REGEX) &&
+	       path_matches(r, subject);
 }
 
 long sandbox_check_path(uint32_t ops, const char *guest)
@@ -168,7 +195,7 @@ long sandbox_check_path(uint32_t ops, const char *guest)
 }
 
 struct net_subject {
-	int ip, loopback;
+	int ip, loopback, protocol;
 	const char *unix_path;
 };
 
@@ -180,6 +207,10 @@ static int match_net(const struct rule *r, const void *subject)
 	case F_ANY: return 1;
 	case F_IP: return s->ip;
 	case F_IP_LOCALHOST: return s->ip && s->loopback;
+	case F_TCP: return s->ip && s->protocol == 6;
+	case F_TCP_LOCALHOST: return s->ip && s->protocol == 6 && s->loopback;
+	case F_UDP: return s->ip && s->protocol == 17;
+	case F_UDP_LOCALHOST: return s->ip && s->protocol == 17 && s->loopback;
 	case F_UNIX_LITERAL: return s->unix_path && !strcmp(s->unix_path, r->pattern);
 	// a path filter on a network operation names an AF_UNIX socket
 	case F_LITERAL: case F_SUBPATH: case F_REGEX: return s->unix_path && path_matches(r, s->unix_path);
@@ -187,9 +218,9 @@ static int match_net(const struct rule *r, const void *subject)
 	}
 }
 
-long sandbox_check_net(uint32_t ops, int ip, int loopback, const char *unix_path)
+long sandbox_check_net(uint32_t ops, int ip, int loopback, int protocol, const char *unix_path)
 {
-	struct net_subject s = { ip, loopback, unix_path };
+	struct net_subject s = { ip, loopback, protocol, unix_path };
 
 	if (!sb.active)
 		return 0;
@@ -227,4 +258,112 @@ void sandbox_import_fd(int fd)
 	// a profile that does not come through leaves nothing running unsandboxed
 	fprintf(stderr, "pdlinux: the sandbox profile did not survive the exec\n");
 	_exit(126);
+}
+
+// ---- other processes' profiles: launchd asks whether a client may look a service up ----
+
+// a profile is published under the host pid and the process's start time, so a reused pid finds none
+static int registry_path(int pid, char *out, size_t size)
+{
+	char stat[64], line[1024];
+	snprintf(stat, sizeof(stat), "/proc/%d/stat", pid);
+	FILE *f = fopen(stat, "r");
+	if (!f)
+		return -1;
+	size_t n = fread(line, 1, sizeof(line) - 1, f);
+	fclose(f);
+	line[n] = 0;
+	// the start time is field 22, counted after the command name's closing parenthesis
+	char *p = strrchr(line, ')');
+	for (int field = 2; p && field < 22; field++)
+		p = strchr(p + 1, ' ');
+	if (!p)
+		return -1;
+	snprintf(out, size, "%s/sandbox/%d-%llu.sb", pdlinux_state_dir(), pid, strtoull(p + 1, NULL, 10));
+	return 0;
+}
+
+static void publish(void)
+{
+	char path[4096];
+
+	if (registry_path(getpid(), path, sizeof(path)) != 0)
+		return;
+	char *slash = strrchr(path, '/');
+	*slash = 0;
+	mkdir(path, 0700);
+	*slash = '/';
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fwrite(sb.blob, 1, sb.size, f);
+		fclose(f);
+	}
+}
+
+static int load_other(int pid, struct profile *out)
+{
+	char path[4096];
+	memset(out, 0, sizeof(*out));
+	if (registry_path(pid, path, sizeof(path)) != 0)
+		return -1;
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return -1;
+	static char buf[4u << 20];
+	size_t n = fread(buf, 1, sizeof(buf), f);
+	fclose(f);
+	return parse(out, buf, n) == 0 ? 0 : -1;
+}
+
+static void free_profile(struct profile *p)
+{
+	for (unsigned i = 0; i < p->count; i++) {
+		if (p->rules[i].re_ok)
+			regfree(&p->rules[i].re);
+		free(p->rules[i].pattern);
+	}
+	free(p->rules);
+	free(p->blob);
+}
+
+struct mach_subject {
+	const char *name;
+	int local;
+};
+
+static int match_mach(const struct rule *r, const void *subject)
+{
+	const struct mach_subject *m = subject;
+
+	switch (r->filter) {
+	case F_ANY: return 1;
+	case F_MACH_GLOBAL: return !m->local && !strcmp(m->name, r->pattern);
+	case F_MACH_LOCAL: return m->local && !strcmp(m->name, r->pattern);
+	default: return 0; // XPC service filters name XPC lookups, not bootstrap names
+	}
+}
+
+// sandbox_check(pid, operation, type, name): 1 when refused. With no operation, whether the process is sandboxed
+long sandbox_query(int pid, const char *operation, int type, const char *name, uint32_t flags, uint64_t *answer)
+{
+	struct profile other, *pr = &sb;
+	int mine = pid == 0 || pid == getpid();
+
+	*answer = 0;
+	if (!mine) {
+		if (load_other(pid, &other) != 0)
+			return 0;
+		pr = &other;
+	}
+	if (!operation) {
+		*answer = !(flags & 0x80000000u) && pr->active;
+	} else if (pr->active && !strcmp(operation, "mach-lookup") && name && (type == 2 || type == 3)) {
+		struct mach_subject m = { name, type == 3 };
+		*answer = !decide_in(pr, SB_MACH_LOOKUP, match_mach, &m);
+		if (*answer)
+			pd_log("sandbox: pid %d may not look up %s\n", pid, name);
+	}
+	if (!mine)
+		free_profile(&other);
+	return 0;
 }
