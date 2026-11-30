@@ -409,6 +409,8 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 		k->ev.qos = e->qos;
 		if (e->filter == EVFILT_MACHPORT || e->filter == EVFILT_PROC || e->filter == EVFILT_VNODE)
 			k->ev.fflags = e->fflags; // the receive options, the process events wanted
+		if (e->filter == EVFILT_MACHPORT)
+			memcpy(k->ev.ext, e->ext, sizeof(k->ev.ext)); // the buffer for a direct receive
 		if (e->filter == EVFILT_VNODE)
 			vn_watch(k);
 		if (e->filter == EVFILT_TIMER) {
@@ -568,11 +570,26 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 			out[n].fflags = NOTE_EXIT;
 			k->ev.flags |= EV_ONESHOT; // a process exits once
 		}
-		if (k->ev.filter == EVFILT_MACHPORT && (k->ev.fflags & 0x2)) {
+		if (k->ev.filter == EVFILT_MACHPORT && (k->ev.fflags & 0x2) && k->ev.ext[0] && k->ev.ext[1]) {
+			// a buffer came with the knote: the message is received into it, as the kernel does, and the
+			// result is in fflags, with the size in ext[1]
+			uint32_t opt = k->ev.fflags;
+			uint32_t *hdr = (uint32_t *)k->ev.ext[0];
+			int r = machc_recv((uint32_t)k->ev.ident, hdr, (uint32_t)k->ev.ext[1], 0, (opt >> 24) & 0xf, 1);
+
+			if (r == 0x10004003) // MACH_RCV_TIMED_OUT: another receiver took it
+				continue;
+			out[n].fflags = (uint32_t)r;
+			out[n].data = r == 0x10004004 && (opt & 0x8) ? (int64_t)k->ev.ident : 0; // MACH_RCV_LARGE_IDENTITY
+			if (r == 0 || r == 0x10004004)
+				out[n].ext[1] = hdr[1];
+		} else if (k->ev.filter == EVFILT_MACHPORT && (k->ev.fflags & 0x2)) {
 			out[n].fflags = 0x10004004; // MACH_RCV_TOO_LARGE
 			out[n].data = (int64_t)k->ev.ident;
 			out[n].ext[0] = 0;
 			out[n].ext[1] = 65536;
+		} else if (k->ev.filter == EVFILT_MACHPORT) {
+			out[n].data = (int64_t)k->ev.ident; // no receive asked for: the name of the port that has a message
 		}
 		n++;
 		if (k->ev.filter == EVFILT_USER && (k->ev.flags & EV_CLEAR))
