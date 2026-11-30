@@ -57,6 +57,30 @@ struct value {
 static char hostname[256];
 
 // the values both forms of sysctl answer, by name; unknown names are ENOENT as on macOS
+// the host CPU's top clock in Hz, from cpufreq or else /proc/cpuinfo, 0 when neither says
+static int64_t cpu_hz(void)
+{
+	long long khz = 0;
+	double mhz = 0;
+	char line[256];
+	FILE *f = fopen("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "r");
+
+	if (f) {
+		if (fscanf(f, "%lld", &khz) != 1)
+			khz = 0;
+		fclose(f);
+	}
+	if (khz > 0)
+		return (int64_t)khz * 1000;
+	f = fopen("/proc/cpuinfo", "r");
+	while (f && fgets(line, sizeof(line), f))
+		if (sscanf(line, "cpu MHz : %lf", &mhz) == 1)
+			break;
+	if (f)
+		fclose(f);
+	return (int64_t)(mhz * 1000000);
+}
+
 static int lookup(const char *name, struct value *v)
 {
 	long cpus = pdlinux_cpus();
@@ -93,6 +117,13 @@ static int lookup(const char *name, struct value *v)
 		*v = (struct value){ I32, NULL, PD_PAGE_SIZE };
 	else if (!strcmp(name, "hw.memsize"))
 		*v = (struct value){ I64, NULL, mem };
+	else if (!strcmp(name, "hw.cpufrequency") || !strcmp(name, "hw.cpufrequency_max") || !strcmp(name, "hw.cpufrequency_min")) {
+		int64_t hz = cpu_hz();
+		if (hz <= 0)
+			return -ENOENT;
+		*v = (struct value){ I64, NULL, hz };
+	} else if (!strcmp(name, "hw.tbfrequency"))
+		*v = (struct value){ I64, NULL, 1000000000 };
 	else if (!strncmp(name, "kern.pd_dri.", 12)) {
 		int i = 0;
 		const char *str = NULL;
@@ -363,7 +394,7 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 		{ CTL_KERN, KERN_HOSTNAME, "kern.hostname" }, { CTL_KERN, KERN_OSVERSION, "kern.osversion" }, { CTL_KERN, 8, "kern.argmax" },
 		{ CTL_HW, HW_MACHINE, "hw.machine" }, { CTL_HW, HW_MODEL, "hw.model" }, { CTL_HW, HW_NCPU, "hw.ncpu" },
 		{ CTL_HW, HW_PAGESIZE, "hw.pagesize" }, { CTL_HW, HW_MEMSIZE, "hw.memsize" },
-		{ CTL_HW, HW_AVAILCPU, "hw.availcpu" },
+		{ CTL_HW, HW_AVAILCPU, "hw.availcpu" }, { CTL_HW, 15, "hw.cpufrequency" }, { CTL_HW, 23, "hw.tbfrequency" },
 	};
 	struct value v;
 
@@ -395,8 +426,12 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 	if (count != 2 || newp != NULL)
 		return count == 2 ? -EPERM : -ENOENT;
 	for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
-		if (table[i].a == mib[0] && table[i].b == mib[1] && lookup(table[i].name, &v) == 0)
+		if (table[i].a == mib[0] && table[i].b == mib[1] && lookup(table[i].name, &v) == 0) {
+			// the numbered hw.cpufrequency is the old int one, held to what an int carries
+			if (mib[0] == CTL_HW && mib[1] == 15)
+				v = (struct value){ I32, NULL, v.i > INT32_MAX ? INT32_MAX : v.i };
 			return copy_out(&v, oldp, oldlenp);
+		}
 	return -ENOENT;
 }
 
