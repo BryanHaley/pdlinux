@@ -127,6 +127,51 @@ in
     '';
   };
 
+  # coreaudiod's pipe output reaching PipeWire, headless: a private PipeWire with a null sink and no sound devices,
+  # pcmplay plays a second of 440 Hz, pw-record takes the sink's monitor: nix run .#runners.audio
+  audio = pkgs.writeShellApplication {
+    name = "pdlinux-audio-test";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.pipewire pkgs.wireplumber pkgs.bubblewrap pkgs.python3 ];
+    text = ''
+      run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-audio-$(id -u)}
+      pw=$run/pipewire
+      rm -rf "$pw"
+      mkdir -p "$pw"
+      export PD_RUN=$run PDLINUX=${pdlinux}/bin/pdlinux PDLINUX_DISPLAY=wayland-rootless
+      unset DISPLAY WAYLAND_DISPLAY PIPEWIRE_REMOTE
+      export PD_ROOT=${systemTree}
+      export PDLINUX_AUDIO_PLAYER="pw-cat --playback --raw --target pdsink --format f32 --rate 48000 --channels 2 -"
+      desktop=${pdlinux}/share/pdlinux/desktop.sh
+      # the host's sound devices stay out of this PipeWire, and its saved volumes and settings too
+      export XDG_STATE_HOME=$pw/state XDG_CONFIG_HOME=$pw/config
+      XDG_RUNTIME_DIR=$pw bwrap --dev-bind / / --tmpfs /dev/snd pipewire > "$pw/pipewire.log" 2>&1 &
+      pwpid=$!
+      sleep 1
+      XDG_RUNTIME_DIR=$pw bwrap --dev-bind / / --tmpfs /dev/snd wireplumber > "$pw/wireplumber.log" 2>&1 &
+      wppid=$!
+      sleep 2
+      export XDG_RUNTIME_DIR=$pw
+      pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=pdsink media.class=Audio/Sink audio.position=[FL FR] object.linger=true }' > /dev/null
+      pw-record --target pdsink -P '{ stream.capture.sink=true }' --format f32 --rate 48000 --channels 2 "$pw/rec.wav" &
+      recpid=$!
+      python3 -c 'import math, struct, sys; sys.stdout.buffer.write(b"".join(struct.pack("<hh", s, s) for s in (int(12000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000))))' > "$run/tone.pcm"
+      trap 'bash $desktop stop; kill $recpid $wppid $pwpid 2> /dev/null || :' EXIT
+      bash "$desktop" start "$PD_ROOT" > "$run/start.log" 2>&1
+      bash "$desktop" shell -c "pcmplay /Volumes/Linux$run/tone.pcm"
+      sleep 1
+      kill $recpid
+      sleep 1
+      python3 -c '
+      import struct, sys
+      d = open(sys.argv[1], "rb").read()
+      d = d[d.find(b"data") + 8:]
+      v = struct.unpack("<%df" % (len(d) // 4), d[:len(d) // 4 * 4])
+      loud = sum(1 for x in v if abs(x) > 0.1)
+      print("recorded %d frames, peak %.3f, %d loud samples" % (len(v) // 2, max(map(abs, v), default=0), loud))
+      sys.exit(0 if loud > 48000 else 1)' "$pw/rec.wav"
+    '';
+  };
+
   # the Mach tests, each a Mach-O program run under pdlinux: nix run .#runners.tests
   tests = pkgs.writeShellApplication {
     name = "pdlinux-tests";

@@ -12,6 +12,8 @@
 # PD_SWAY     a sway binary to start as the compositor; leave unset to use the WAYLAND_DISPLAY already running
 # PD_BACKEND  the compositor's backend: headless (default) or x11, a window on the X display in DISPLAY
 # PD_SIZE     the compositor output size, default 1280x800 headless and the window manager's choice for x11
+# PDLINUX_AUDIO_PLAYER  the host command that plays coreaudiod's output, 48 kHz stereo float on its stdin; default
+#             pw-cat (PipeWire), else pacat (PulseAudio). PDLINUX_AUDIO=0 leaves audio out
 # PDLINUX_DISPLAY  wayland-rootless: on the WAYLAND_DISPLAY already running, no MenuBar, Dock or Finder, each window
 #             a window of that compositor with its menus in the window, wayland-desktop: the whole shell there too
 #
@@ -83,6 +85,26 @@ restore_schemes() {
 	rm -rf "$run/schemes"
 }
 
+# coreaudiod plays into a FIFO it finds at /var/db/coreaudiod.out, a host player reads the other end. The player
+# opens it before coreaudiod does and keeps it open, so a coreaudiod restart is no end of file
+audio_bridge() {
+	local player=${PDLINUX_AUDIO_PLAYER:-} fifo=$run/pdlinux-state/var/db/coreaudiod.out
+	[ "${PDLINUX_AUDIO:-1}" != 0 ] || return 0
+	if [ -z "$player" ]; then
+		if command -v pw-cat > /dev/null; then
+			player="pw-cat --playback --raw --format f32 --rate 48000 --channels 2 -"
+		elif command -v pacat > /dev/null; then
+			player="pacat --playback --raw --format float32le --rate 48000 --channels 2"
+		else
+			return 0
+		fi
+	fi
+	mkdir -p "${fifo%/*}"
+	[ -p "$fifo" ] || { rm -f "$fifo"; mkfifo -m 600 "$fifo"; }
+	"$setsid" sh -c "exec $player < '$fifo'" > $run/audio.log 2>&1 &
+	echo $! >> $pids
+}
+
 stop() {
 	restore_schemes
 	[ -f $pids ] || return 0
@@ -147,7 +169,8 @@ start)
 		  done
 		  echo '</dict></plist>'; } > $db/overrides.plist
 	done
-	guestenv "$root" WAYLAND_DISPLAY=$WAYLAND_DISPLAY PATH=/bin:/usr/bin \
+	audio_bridge
+	guestenv "$root" WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} PATH=/bin:/usr/bin \
 		"$setsid" "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
 	echo $! >> $pids
 	sleep 9

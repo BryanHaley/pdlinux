@@ -47,6 +47,15 @@ with its menus in a strip inside the window and the compositor's own title bar
 when it offers one. Set `PDLINUX_DISPLAY=wayland-desktop` to bring up
 PureDarwin's menu bar, Dock and Finder there as well.
 
+### Audio
+
+The desktop runners play PureDarwin's sound on the host. coreaudiod mixes
+into a FIFO in the guest's `/var/db`, and a host player reads the other end:
+`pw-cat` when PipeWire is there, else PulseAudio's `pacat`. Set
+`PDLINUX_AUDIO_PLAYER` to another command that reads 48 kHz stereo float on
+its stdin, or `PDLINUX_AUDIO=0` to leave audio out. `nix run .#runners.audio`
+checks the whole path headless, on a private PipeWire with a null sink.
+
 ## Install
 
 `pdlinux-bundle` is the loader, machd and the PureDarwin system tree together,
