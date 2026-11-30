@@ -25,6 +25,7 @@
 
 #define KERN_INVALID_ARGUMENT 4
 #define KERN_NO_SPACE 3
+#define KERN_INVALID_RIGHT 17
 #define KERN_RESOURCE_SHORTAGE 6
 #define VM_FLAGS_ANYWHERE 1
 
@@ -74,7 +75,7 @@ int memobj_create(uint64_t size, uint32_t *name)
 
 // an entry for memory already mapped from an entry (Chromium makes a read-only entry of a shared region this way):
 // a second name for the same file, so both see the same pages
-int memobj_share(uint64_t address, uint64_t size, uint32_t *name)
+int memobj_share(uint64_t address, uint64_t size, int prot, uint32_t *name)
 {
 	char line[512], prefix[96], src[96], dst[96];
 	uint32_t id, n;
@@ -119,6 +120,14 @@ int memobj_share(uint64_t address, uint64_t size, uint32_t *name)
 	if (link(src, dst) != 0) {
 		machc_destruct(n, 1);
 		return KERN_RESOURCE_SHORTAGE;
+	}
+	if (!(prot & 2)) { // an entry without write permission can not be mapped writable, as on Darwin
+		char mark[104];
+		int fd;
+
+		snprintf(mark, sizeof(mark), "%s.ro", dst);
+		if ((fd = open(mark, O_WRONLY | O_CREAT | O_CLOEXEC, 0600)) >= 0)
+			close(fd);
 	}
 	machc_mod_refs(n, 1, -1);
 	*name = n;
@@ -194,7 +203,7 @@ int memobj_open_path(const char *path)
 	return memobj_dmabuf((uint32_t)strtoul(path + 11, NULL, 16));
 }
 
-int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot)
+int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot, int max_prot)
 {
 	char path[96];
 	uint32_t id;
@@ -209,6 +218,13 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 			return KERN_INVALID_ARGUMENT;
 		if (entry_path(path, sizeof(path), id) != 0)
 			return KERN_INVALID_ARGUMENT;
+		if ((prot | max_prot) & 2) {
+			char mark[104];
+
+			snprintf(mark, sizeof(mark), "%s.ro", path);
+			if (access(mark, F_OK) == 0)
+				return KERN_INVALID_RIGHT;
+		}
 		// a GPU entry has no file, its pages are the dma-buf the broker keeps
 		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0)
 			return KERN_INVALID_ARGUMENT;

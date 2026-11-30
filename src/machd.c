@@ -427,8 +427,7 @@ static void send_dropped(int port)
 	if (p->receiver < 0 && port < MAX_PORTS) {
 		char path[96];
 
-		machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)port);
-		unlink(path);
+		machd_entry_unlink((uint32_t)getpid(), (uint32_t)port);
 		if (has_memfd[port]) {
 			close(memfds[port]);
 			has_memfd[port] = 0;
@@ -851,8 +850,7 @@ static void collect_ports(void)
 			freed++;
 			// the memory of a memory entry lives as long as its port
 			char path[96];
-			machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)p);
-			unlink(path);
+			machd_entry_unlink((uint32_t)getpid(), (uint32_t)p);
 			if (has_memfd[p]) {
 				close(memfds[p]);
 				has_memfd[p] = 0;
@@ -1516,8 +1514,7 @@ static void unlink_entries(void)
 
 	for (int p = 1; p < MAX_PORTS; p++)
 		if (ports[p].used) {
-			machd_entry_path(path, sizeof(path), (uint32_t)getpid(), (uint32_t)p);
-			unlink(path);
+			machd_entry_unlink((uint32_t)getpid(), (uint32_t)p);
 		}
 }
 

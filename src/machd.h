@@ -113,6 +113,17 @@ static inline void machd_entry_path(char *path, size_t size, uint32_t broker_pid
 	snprintf(path, size, "/dev/shm/pdlinux.%u.%u.me%u", (unsigned)getuid(), broker_pid, port);
 }
 
+// the file of a memory entry made read-only has a mark beside it, a file of the same name and a .ro suffix
+static inline void machd_entry_unlink(uint32_t broker_pid, uint32_t port)
+{
+	char path[104];
+
+	machd_entry_path(path, 96, broker_pid, port);
+	unlink(path);
+	strcat(path, ".ro");
+	unlink(path);
+}
+
 void machd_path(char *buf, size_t size);
 int machd_main(const char *path);
 

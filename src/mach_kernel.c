@@ -512,7 +512,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		memcpy(&permission, b + 16, 4);
 		if (!(permission & 0x20000)) { // not MAP_MEM_NAMED_CREATE: an entry for memory this task has mapped, at offset
 			size = (size + 4095) & ~4095ull;
-			kr = memobj_share(offset, size, &name);
+			kr = memobj_share(offset, size, permission, &name);
 		} else // 0x40000000 is ours: the pages are a dma-buf, for an IOSurface the GPU works in
 			kr = (permission & 0x40000000) ? memobj_create_gpu(size, &name) : memobj_create(size, &name);
 		if (kr != 0)
@@ -544,7 +544,7 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		uint32_t object = *(const uint32_t *)(b + 4);
 		const uint8_t *p = b + 4 + 12 + sizeof(struct ndr_record);
 		uint64_t address, size, offset;
-		int32_t flags, cur;
+		int32_t flags, cur, max;
 		int kr;
 
 		memcpy(&address, p, 8);
@@ -552,7 +552,8 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		memcpy(&flags, p + 24, 4);
 		memcpy(&offset, p + 28, 8);
 		memcpy(&cur, p + 40, 4);
-		kr = memobj_map(object, &address, size, flags, offset, cur);
+		memcpy(&max, p + 44, 4);
+		kr = memobj_map(object, &address, size, flags, offset, cur, max);
 		if (kr != 0)
 			return reply_simple(buf, &copy, kr);
 		struct __attribute__((packed)) {
