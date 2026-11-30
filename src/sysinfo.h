@@ -1,5 +1,5 @@
 // sysinfo.h - sysctl, directory reads and file system statistics in Darwin's layouts
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_SYSINFO_H
 #define PDLINUX_SYSINFO_H

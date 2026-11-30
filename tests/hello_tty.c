@@ -1,5 +1,5 @@
 // hello_tty.c - terminal control through libSystem: termios get, raw mode and back, window size, process group
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK; Darwin's termios has 64-bit flag words
 struct termios { unsigned long iflag, oflag, cflag, lflag; unsigned char cc[20]; unsigned long ispeed, ospeed; };

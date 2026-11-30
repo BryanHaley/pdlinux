@@ -1,5 +1,5 @@
 // kevent.h - the workqueue kqueue libdispatch registers on
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_KEVENT_H
 #define PDLINUX_KEVENT_H

@@ -1,5 +1,5 @@
 // vmmap.h - memory mapping with the Darwin side's page size, and the lowering of code that is mapped executable
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_VMMAP_H
 #define PDLINUX_VMMAP_H

@@ -1,6 +1,6 @@
 // hello_pac_a64.c - a static arm64e Mach-O that runs pointer-authentication instructions it wrote into a MAP_JIT region,
 // which nothing lowered, so a CPU without PAuth raises undefined instruction and the emulation answers
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 typedef unsigned long u64;
 typedef unsigned int u32;

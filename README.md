@@ -95,4 +95,4 @@ under Docker's default seccomp profile with no extra flags, and as a non-root
 
 ## Licence
 
-MPL-2.0 OR BSD-2-Clause, see LICENSE and NOTICE.
+MPL-2.0 OR BSD-2-Clause OR Apache-2.0, see LICENSE and NOTICE.

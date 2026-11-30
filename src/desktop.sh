@@ -1,6 +1,6 @@
 #!/bin/bash
 # desktop.sh - launchd as pid 1 on a system tree, a compositor, then MenuBar, Dock and Finder, all under pdlinux
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 #
 # desktop.sh start ROOT   boot ROOT (a system tree with the desktop packages) and show the desktop
 # desktop.sh shell [ARG...]   zsh -l in the foreground on this terminal, the guest's own environment

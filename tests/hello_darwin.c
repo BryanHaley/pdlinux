@@ -1,5 +1,5 @@
 // hello_darwin.c - a static x86_64 Mach-O making Darwin system calls, the way libsystem_kernel's stubs do
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define DARWIN_UNIX(n) (0x2000000L | (n))
 

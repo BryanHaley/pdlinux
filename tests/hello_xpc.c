@@ -1,6 +1,6 @@
 // hello_xpc.c - an XPC round trip through launchd: "serve" is a launchd job listening on a Mach service and echoing
 // dictionaries, the default role connects to it, sends one, and prints the reply
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef void *xpc_object_t;

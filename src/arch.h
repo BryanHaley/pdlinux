@@ -1,5 +1,5 @@
 // arch.h - the host CPU's side of a trapped Darwin call: where the arguments, results and stack arguments live
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_ARCH_H
 #define PDLINUX_ARCH_H

@@ -1,6 +1,6 @@
 // sockets.c - BSD sockets in Darwin's forms: sockaddrs with a length byte, Darwin's families, option numbers,
 // message flags and the msghdr and cmsghdr layouts, descriptor passing included
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <errno.h>

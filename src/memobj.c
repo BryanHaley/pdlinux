@@ -1,5 +1,5 @@
 // memobj.c - memory entries: a port that stands for a piece of shared memory, which any task holding a send right can map
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 //
 // A memory entry is a broker port whose memory is a file in /dev/shm named by the port's number. The file is
 // removed by the broker when the last name for the port goes, as the memory goes with the last right on Darwin.

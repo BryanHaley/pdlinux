@@ -1,5 +1,5 @@
 // commpage.c - the page macOS maps at a fixed address in every x86_64 process: CPU facts and the clock that mach_absolute_time reads
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include "arch.h"

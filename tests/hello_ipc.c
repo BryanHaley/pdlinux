@@ -1,6 +1,6 @@
 // hello_ipc.c - Mach messages between two processes: a bootstrap port inherited across fork, a request with a
 // send-once reply right, the answer coming back through it
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef unsigned int mach_port_t, mach_msg_bits_t, mach_msg_size_t, mach_msg_option_t, mach_msg_timeout_t;

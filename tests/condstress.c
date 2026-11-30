@@ -1,6 +1,6 @@
 // condstress2.c - threads passing a token round with the condition signalled after the mutex is dropped, for default
 // and recursive mutexes (the second kind makes libpthread use psynch condition variables), no timeouts anywhere
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <pthread.h>
 #include <stdatomic.h>

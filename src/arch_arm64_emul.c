@@ -1,5 +1,5 @@
 // arch_arm64_emul.c - instructions an arm64 host CPU may lack, emulated on the undefined-instruction trap
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 // the same set the PureDarwin kernel emulates (osfmk/arm64/sleh.c): SHA3, FEAT_LSE atomics, FEAT_DotProd, half-precision FCMP and FMOV
 
 #if defined(__aarch64__)

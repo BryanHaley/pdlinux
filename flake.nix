@@ -1,5 +1,5 @@
 # flake.nix - pdlinux: macOS and PureDarwin Mach-O programs on a Linux host
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 {
   inputs = {
     # the frameworks and the Darwin userland come from PureDarwin's staging repository, which is private,

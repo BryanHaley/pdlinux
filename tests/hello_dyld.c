@@ -1,5 +1,5 @@
 // hello_dyld.c - a dynamic Mach-O linked against PureDarwin's libSystem: dyld4 loads it, libc prints
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared here so the test needs no SDK: libSystem provides all four
 int printf(const char *, ...);

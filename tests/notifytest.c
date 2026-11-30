@@ -1,6 +1,6 @@
 // notifytest.c - the port notifications: no senders with the make-send count, port destroyed, send-once, dead name and
 // port deleted, the previous request coming back, and the same request made as a MIG message to the task port
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <mach/mach.h>
 #include <mach/notify.h>

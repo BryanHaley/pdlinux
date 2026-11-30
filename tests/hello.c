@@ -1,5 +1,5 @@
 // hello.c - a static x86_64 Mach-O that talks to Linux directly: proves the loader before libsystem_kernel is retargeted
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // Linux x86_64 system call numbers
 #define LINUX_WRITE 1

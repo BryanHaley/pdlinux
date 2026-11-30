@@ -1,5 +1,5 @@
 // arch_arm64.c - the arm64 host: Darwin code lowered as it is mapped, traps standing in for svc, PAC emulation, the thread pointer
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #if defined(__aarch64__)
 #define _GNU_SOURCE

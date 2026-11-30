@@ -1,5 +1,5 @@
 // memobj_test.c - memory entries under pdlinux: made, mapped twice, shared with a forked child
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>

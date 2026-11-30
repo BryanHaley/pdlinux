@@ -1,6 +1,6 @@
 // machd.c - the Mach IPC broker every pdlinux process talks to: tasks, port names and rights, message queues,
 // blocking receives and special ports, kept the way the kernel keeps them, over a Unix socket
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <dirent.h>

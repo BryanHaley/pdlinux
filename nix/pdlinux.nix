@@ -1,5 +1,5 @@
 # pdlinux.nix - the loader and machd, with desktop.sh to bring up a PureDarwin desktop on a system tree
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 { lib, stdenv, glibc, src }:
 
 stdenv.mkDerivation {

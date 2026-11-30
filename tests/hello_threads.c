@@ -1,5 +1,5 @@
 // hello_threads.c - four pthreads through libSystem, a shared counter, joins and a mutex
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef struct _opaque_pthread_t *pthread_t;

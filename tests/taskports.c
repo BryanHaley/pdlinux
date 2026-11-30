@@ -1,5 +1,5 @@
 // taskports.c - task ports for other processes under pdlinux: task_for_pid, task and thread info, regions, memory
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>

@@ -1,5 +1,5 @@
 // lowercache.c - lowered copies of Mach-O files, so code is rewritten once and its pages are shared between processes
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 // the original file is never written: the copy lives in the cache directory, keyed by the file's identity, and carries
 // the SHA-256 of the original's content and a hash of its own body, both checked when it is opened
 

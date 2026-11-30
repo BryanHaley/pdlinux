@@ -1,5 +1,5 @@
 // threads.c - Darwin's bsdthread calls on host threads: each one gets its own trap stack and dispatch selector
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <errno.h>

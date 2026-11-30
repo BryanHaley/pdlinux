@@ -1,5 +1,5 @@
 // hello_timer.c - libdispatch timers: dispatch_after_f and a repeating timer source, both on the global queue
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef void *dispatch_queue_t, *dispatch_semaphore_t, *dispatch_source_t, *dispatch_object_t;

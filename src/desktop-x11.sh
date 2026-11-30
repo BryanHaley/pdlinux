@@ -1,6 +1,6 @@
 #!/bin/bash
 # desktop-x11.sh - launchd as pid 1 on a system tree, with every window an X window on the host's display
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 #
 # desktop-x11.sh start ROOT     boot ROOT, nothing of the PureDarwin desktop shell starts: no Dock, no Finder desktop, no wallpaper
 # desktop-x11.sh shell [ARG...]   zsh -l in the foreground on this terminal, the guest's own environment

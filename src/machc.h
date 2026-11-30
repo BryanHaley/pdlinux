@@ -1,5 +1,5 @@
 // machc.h - the client side of the Mach IPC broker
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_MACHC_H
 #define PDLINUX_MACHC_H

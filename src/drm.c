@@ -1,6 +1,6 @@
 // drm.c - the host's DRM render nodes for Darwin programs: ioctl numbers in Linux's encoding and the kern.pd_dri
 // sysctls PureDarwin's libdrm reads to find each node's PCI device
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <dirent.h>

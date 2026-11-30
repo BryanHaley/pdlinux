@@ -1,5 +1,5 @@
 # bundle.nix - pdlinux as an end-user install and as an OCI image
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 { pkgs, lib, pdlinux, systemTree, suffix ? "", tag ? "latest" }:
 
 let

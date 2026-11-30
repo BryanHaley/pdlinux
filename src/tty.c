@@ -1,6 +1,6 @@
 // tty.c - terminal ioctls in Darwin's forms: struct termios with 64-bit flag words, BSD flag bits and control
 // character slots, numeric speeds, and Darwin's ioctl numbers for window size, controlling terminal and groups
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <asm/termbits.h>

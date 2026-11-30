@@ -1,5 +1,5 @@
 // hello_pthread_exit.c - threads that end with pthread_exit, which calls __disable_threadsignal on the way out
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef struct _opaque_pthread_t *pthread_t;

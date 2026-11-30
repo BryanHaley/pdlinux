@@ -1,5 +1,5 @@
 // hello_jit_a64.c - a static arm64 Mach-O that runs code it wrote itself: an mprotect flip and a MAP_JIT region
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 static long darwin_call(long number, long a, long b, long c, long d, long e, long f)
 {

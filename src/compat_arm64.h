@@ -1,5 +1,5 @@
 // compat_arm64.h - the Linux system calls the generic (arm64) table lacks, as the calls that replace them
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 // built with -include compat_arm64.h: syscall() takes the x86 numbers these files use and maps them to what arm64 has
 
 #ifndef PDLINUX_COMPAT_ARM64_H

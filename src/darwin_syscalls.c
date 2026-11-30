@@ -1,5 +1,5 @@
 // darwin_syscalls.c - Darwin system calls emulated on Linux: Syscall User Dispatch traps the program's syscall instructions here
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <errno.h>

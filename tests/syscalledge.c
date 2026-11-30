@@ -1,5 +1,5 @@
 // syscalledge.c - system call edge cases under pdlinux: a failed spawn, a big poll, a failed executable mapping
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <errno.h>
 #include <fcntl.h>

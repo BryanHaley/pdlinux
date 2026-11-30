@@ -1,5 +1,5 @@
 // darwin_syscalls.h - Darwin system call emulation on Linux, through Syscall User Dispatch
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #ifndef PDLINUX_DARWIN_SYSCALLS_H
 #define PDLINUX_DARWIN_SYSCALLS_H

@@ -1,6 +1,6 @@
 // xcbthreads.c - two threads on one xcb connection as Mesa's swapchain uses it: one waits for Present events, the
 // other makes get_geometry round trips, while the main thread resizes the window; any thread stuck for seconds is a hang
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <pthread.h>
 #include <stdatomic.h>

@@ -1,5 +1,5 @@
 // hello_dispatch.c - libdispatch on the global queues: async blocks of work in a group, a semaphore and dispatch_apply
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 // declared by hand: the test builds without an SDK
 typedef void *dispatch_queue_t, *dispatch_group_t, *dispatch_semaphore_t;

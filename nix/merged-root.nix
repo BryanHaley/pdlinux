@@ -1,5 +1,5 @@
 # merged-root.nix - one guest root over several tree tiers, each its own store path
-# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 { runCommand, name, parts }:
 
 # directories are made here, links are copied as they are so relative ones resolve across tiers, files link to their tier

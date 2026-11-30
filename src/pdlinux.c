@@ -1,5 +1,5 @@
 // pdlinux.c - runs an x86_64 Mach-O program on Linux: maps its segments, builds the stack the macOS kernel would, and jumps to it
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <errno.h>

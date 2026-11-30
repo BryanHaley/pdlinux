@@ -1,6 +1,6 @@
 // kevent.c - the workqueue kqueue libdispatch registers on: timers, user events and file readiness, delivered to
 // kevent worker threads the way the kernel hands them over
-// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #define _GNU_SOURCE
 #include <errno.h>
