@@ -88,6 +88,10 @@ static struct knote *knote_chunks[MAX_CHUNKS];
 static int nchunks;
 #define NKNOTES (nchunks * KNOTE_CHUNK)
 #define KN(i) knote_chunks[(i) / KNOTE_CHUNK][(i) % KNOTE_CHUNK]
+// the kqueue each kqueue() descriptor stands for, 0 for none
+#define MAX_KQ_FD 4096
+static int kq_of_fd[MAX_KQ_FD];
+static int kq_ready_locked(int kq, uint64_t now, int depth);
 
 static void vn_release(struct knote *k);
 
@@ -525,6 +529,16 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 				if (soon < *next)
 					*next = soon;
 			}
+		} else if (k->ev.filter == EVFILT_READ && k->ev.ident < MAX_KQ_FD && kq_of_fd[k->ev.ident]) {
+			// a kqueue descriptor is readable when its own kqueue has events, which its eventfd does not show
+			if (kq_ready_locked(kq_of_fd[k->ev.ident], now, 1)) {
+				ready = 1;
+				data = 1;
+			} else {
+				uint64_t soon = now + 20000000ull;
+				if (soon < *next)
+					*next = soon;
+			}
 		} else if (k->ev.filter == EVFILT_READ || k->ev.filter == EVFILT_WRITE) {
 			struct pollfd p = { (int)k->ev.ident, k->ev.filter == EVFILT_READ ? POLLIN : POLLOUT, 0 };
 			if (poll(&p, 1, 0) == 1 && p.revents) {
@@ -714,8 +728,6 @@ void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *chang
 }
 
 // kqueue(): an eventfd stands for it, so close, dup and inheritance behave; the engine keys its knotes by it
-#define MAX_KQ_FD 4096
-static int kq_of_fd[MAX_KQ_FD];
 static int next_kq = 1;
 
 // a descriptor closed or replaced: its read and write knotes go, in every kqueue, as the kernel drops them
@@ -801,17 +813,11 @@ long darwin_kevent_fd(int fd, const struct kevent_qos_s *changes, int nchanges, 
 	return n;
 }
 
-// whether a kqueue() descriptor has anything ready, without consuming it: what select and poll report for it
-int darwin_kqueue_ready(int fd)
+// whether kqueue kq has anything ready, without consuming it, kq_lock held; depth bounds kqueues inside kqueues
+static int kq_ready_locked(int kq, uint64_t now, int depth)
 {
 	int ready = 0;
 
-	if (fd < 0 || fd >= MAX_KQ_FD || !kq_of_fd[fd])
-		return -1;
-	int kq = kq_of_fd[fd];
-	uint64_t now = now_ns();
-	pthread_mutex_lock(&kq_lock);
-	vn_drain();
 	for (int i = 0; i < NKNOTES && !ready; i++) {
 		struct knote *k = &KN(i);
 		if (!k->used || !k->enabled || k->kq != kq)
@@ -828,11 +834,24 @@ int darwin_kqueue_ready(int fd)
 			ready = darwin_signal_count((int)k->ev.ident) > k->sigseen;
 		else if (k->ev.filter == EVFILT_PROC && (k->ev.fflags & NOTE_EXIT))
 			ready = proc_exited(k);
+		else if (k->ev.filter == EVFILT_READ && k->ev.ident < MAX_KQ_FD && kq_of_fd[k->ev.ident])
+			ready = depth < 4 && kq_ready_locked(kq_of_fd[k->ev.ident], now, depth + 1);
 		else if (k->ev.filter == EVFILT_READ || k->ev.filter == EVFILT_WRITE) {
 			struct pollfd p = { (int)k->ev.ident, k->ev.filter == EVFILT_READ ? POLLIN : POLLOUT, 0 };
 			ready = poll(&p, 1, 0) == 1 && p.revents;
 		}
 	}
+	return ready;
+}
+
+// whether a kqueue() descriptor has anything ready, without consuming it: what select and poll report for it
+int darwin_kqueue_ready(int fd)
+{
+	if (fd < 0 || fd >= MAX_KQ_FD || !kq_of_fd[fd])
+		return -1;
+	pthread_mutex_lock(&kq_lock);
+	vn_drain();
+	int ready = kq_ready_locked(kq_of_fd[fd], now_ns(), 0);
 	pthread_mutex_unlock(&kq_lock);
 	return ready;
 }
