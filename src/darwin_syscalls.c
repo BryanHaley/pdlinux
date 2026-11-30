@@ -22,6 +22,7 @@
 #include <linux/futex.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <semaphore.h>
 #include <sys/sem.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2238,6 +2239,49 @@ static long sb_precheck(long number, long *a)
 	}
 }
 
+// a named POSIX semaphore's name as a host one: a single leading slash, the rest flat
+static const char *sem_name(const char *name, char *out, size_t size)
+{
+	size_t k = 0;
+
+	if (!name)
+		return NULL;
+	out[k++] = '/';
+	out[k++] = 'p', out[k++] = 'd', out[k++] = '.';
+	for (const char *c = name; *c && k < size - 1; c++)
+		if (!(c == name && *c == '/'))
+			out[k++] = *c == '/' ? '_' : *c;
+	out[k] = 0;
+	return out;
+}
+
+// waitid(idtype, id, siginfo, options): Darwin's option bits and siginfo layout around the host call
+static long darwin_waitid(long idtype, long id, void *dinfo, long options)
+{
+	siginfo_t si;
+	int o = 0;
+
+	if (options & 0x1) o |= WNOHANG;
+	if (options & 0x4) o |= WEXITED;
+	if (options & 0x8) o |= WSTOPPED;
+	if (options & 0x10) o |= WCONTINUED;
+	if (options & 0x20) o |= WNOWAIT;
+	memset(&si, 0, sizeof(si));
+	long r = raw(SYS_waitid, idtype, idtype == P_PID ? pid_in(id) : id, (long)&si, o, 0, 0);
+	if (r < 0 || !dinfo)
+		return r;
+	// struct __siginfo: signo, errno, code, pid, uid, status, addr, value, band, pad
+	int32_t *d = dinfo;
+	memset(dinfo, 0, 104);
+	d[0] = si.si_signo ? darwin_signal_from_linux(si.si_signo) : 0;
+	d[1] = si.si_errno;
+	d[2] = si.si_code;
+	d[3] = si.si_pid ? (int32_t)pid_out(si.si_pid) : 0;
+	d[4] = (int32_t)uid_out(si.si_uid);
+	d[5] = si.si_code == CLD_EXITED ? si.si_status : (si.si_status ? darwin_signal_from_linux(si.si_status) : 0);
+	return r;
+}
+
 static long unix_call(long number, long *a, ucontext_t *uc)
 {
 	char buf[4096];
@@ -2265,6 +2309,29 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		long r = raw(SYS_semctl, a[0], a[1], cmd[a[2]], a[3], 0, 0);
 		// the last process to operate is a host pid, the program knows its Darwin one
 		return a[2] == 4 && r > 0 ? pid_out(r) : r;
+	}
+	// named POSIX semaphores: the host's, the guest's handle is the host sem_t pointer, which is the same address space
+	case 268: {
+		char n[300];
+		sem_t *sem = a[1] & 0x200 ? sem_open(sem_name((const char *)a[0], n, sizeof(n)), linux_open_flags(a[1]), (mode_t)a[2], (unsigned)a[3])
+		                          : sem_open(sem_name((const char *)a[0], n, sizeof(n)), linux_open_flags(a[1]));
+		return sem == SEM_FAILED ? -errno : (long)sem;
+	}
+	case 269: return sem_close((sem_t *)a[0]) == 0 ? 0 : -errno;
+	case 270: {
+		char n[300];
+		return sem_unlink(sem_name((const char *)a[0], n, sizeof(n))) == 0 ? 0 : -errno;
+	}
+	case 271: case 420: return sem_wait((sem_t *)a[0]) == 0 ? 0 : -errno;
+	case 272: return sem_trywait((sem_t *)a[0]) == 0 ? 0 : -errno;
+	case 273: return sem_post((sem_t *)a[0]) == 0 ? 0 : -errno;
+	case 173: return darwin_waitid(a[0], a[1], (void *)a[2], a[3]);
+	// sigreturn with no context only switches the alternate stack's in-use mark, which the host keeps
+	case 184: return a[0] == 0 ? 0 : -EINVAL;
+	// syscall(2): the number first, the arguments after it
+	case 0: {
+		long b[6] = { a[1], a[2], a[3], a[4], a[5], 0 };
+		return a[0] > 0 && a[0] != 0 ? unix_call(a[0], b, uc) : -ENOSYS;
 	}
 	case 266: case 267: { // shm_open, shm_unlink: a file under /dev/shm, the name made flat
 		char shm[300];
@@ -3383,8 +3450,9 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
 		        cur_ss.ss_flags, (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[16], (unsigned long long)r[30],
 		        (unsigned long long)uc->uc_mcontext.sp);
 #else
-		pd_log("pdlinux:   blocked %lx, altstack flags %d, rax %llx rdi %llx rbx %llx\n", *(unsigned long *)&uc->uc_sigmask,
-		        cur_ss.ss_flags, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBX]);
+		pd_log("pdlinux:   blocked %lx, altstack flags %d, rax %llx rdi %llx rsi %llx rdx %llx rbx %llx\n", *(unsigned long *)&uc->uc_sigmask,
+		        cur_ss.ss_flags, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RSI],
+		        (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_RBX]);
 #endif
 	}
 	if (fp && ((uintptr_t)fp & 7) == 0 && (uintptr_t)fp > 0x1000 && getenv("PDLINUX_CRASH_CODE")) {

@@ -49,6 +49,12 @@ static void init_tables(void)
 			to_darwin[to_linux[d]] = d;
 }
 
+int darwin_signal_from_linux(int sig)
+{
+	init_tables();
+	return sig > 0 && sig < 65 ? to_darwin[sig] : 0;
+}
+
 // the 32-bit Darwin sigset and the Linux one; SIGSYS stays deliverable, the emulation runs on it
 static uint64_t mask_to_linux(uint32_t m)
 {
