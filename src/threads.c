@@ -301,6 +301,7 @@ long darwin_bsdthread_terminate(uint64_t stack, uint64_t size, uint32_t port, ui
 // the kernel workqueue libdispatch's global queues run on: requests start or wake workers, a returning worker
 // parks until the next request and then re-enters start_wqthread with REUSE, or exits after a quiet spell
 #define WQ_STACK (512 * 1024)
+#define WQ_KEVENT_LIST_LEN 16
 #define WQ_FLAG_THREAD_PRIO_QOS 0x00004000
 #define WQ_FLAG_THREAD_OVERCOMMIT 0x00010000
 #define WQ_FLAG_THREAD_REUSE 0x00020000
@@ -369,7 +370,8 @@ static void wq_entry(struct entry *e, const struct request *r)
 	is_manager = (r->flags & WQ_FLAG_MANAGER) != 0;
 	wq_wl = r->wl;
 	if (r->n > 0 || r->wl) {
-		list = (wq_self - (uint64_t)r->n * sizeof(struct kevent_qos_s)) & ~15ull;
+		// room for a whole list, as the kernel leaves it: libdispatch writes the events it hands back there
+		list = (wq_self - WQ_KEVENT_LIST_LEN * sizeof(struct kevent_qos_s)) & ~15ull;
 		memcpy((void *)list, r->ev, (size_t)r->n * sizeof(struct kevent_qos_s));
 		top = list;
 		// a workloop worker finds the workloop id just below its event list
