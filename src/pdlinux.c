@@ -307,9 +307,10 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 	if (sl < 0)
 		die("cannot find this loader", "/proc/self/exe");
 	self[sl] = 0;
-	snprintf(rooted_interp, sizeof(rooted_interp), "%s%s", root && interp[0] == '/' ? root : "", interp);
 	// an interpreter missing from the root is the host's, which darwin_execve has already allowed
-	if (root && interp[0] == '/' && access(rooted_interp, F_OK) != 0)
+	if (root && interp[0] == '/')
+		pdlinux_root_lookup(interp, rooted_interp, sizeof(rooted_interp));
+	else
 		snprintf(rooted_interp, sizeof(rooted_interp), "%s", interp);
 	char **nargv = calloc((size_t)argc + 6, sizeof(char *));
 	int i = 0;
@@ -376,6 +377,14 @@ int main(int argc, char **argv, char **envp)
 		argc -= 2;
 	}
 	const char *path = argv[1];
+	// a program named inside the root is looked up there, so a link on the way stays inside it
+	const char *root = getenv("PDLINUX_ROOT");
+	size_t rl = root ? strlen(root) : 0;
+	char in_root[4096];
+	if (rl && !strncmp(path, root, rl) && path[rl] == '/') {
+		path = pdlinux_root_lookup(path + rl, in_root, sizeof(in_root));
+		argv[1] = (char *)path;
+	}
 	exec_shebang_or_elf(path, argc - 1, argv + 1, envp);
 #ifdef PD_ARM64
 	arch_init_process();
@@ -389,10 +398,13 @@ int main(int argc, char **argv, char **envp)
 	if (img.has_dylinker) {
 		// dyld from the PureDarwin root when one is given, its own entry point, the program's header on its stack
 		char dyld_path[2048];
-		const char *root = getenv("PDLINUX_ROOT");
 		struct image dyld;
 
-		snprintf(dyld_path, sizeof(dyld_path), "%s%s", root ? root : "", img.dylinker);
+		// LC_LOAD_DYLINKER names a guest path, its links stay inside the root
+		if (root)
+			pdlinux_root_lookup(img.dylinker, dyld_path, sizeof(dyld_path));
+		else
+			snprintf(dyld_path, sizeof(dyld_path), "%s", img.dylinker);
 		main_header = img.text_base;
 		map_image(dyld_path, &dyld, 1);
 		if (!dyld.has_thread)

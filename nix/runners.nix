@@ -136,6 +136,8 @@ in
       mkdir -p "$run"
       failed=0
       for t in ${tests}/usr/local/bin/*; do
+        # the root_ tests run on a root of their own, below
+        case $(basename "$t") in root_*) continue ;; esac
         out=$(${guest systemTree ""} "$t" 2>&1) && rc=0 || rc=$?
         echo "$(basename "$t") rc=$rc $(echo "$out" | tail -1 | cut -c1-90)"
         # hello_dyld returns 3 on purpose, to check an exit status passes through
@@ -143,6 +145,21 @@ in
         [ "$(basename "$t")" != hello_dyld ] || want=3
         [ "$rc" = "$want" ] || failed=1
       done
+      # links in the root stay inside it: the system tree with an /etc of its own, whose links point at host files
+      esc=$run/escape-root
+      rm -rf "$esc"
+      mkdir -p "$esc/etc"
+      for e in ${systemTree}/*; do
+        [ "$(basename "$e")" = etc ] || ln -s "$e" "$esc/$(basename "$e")"
+      done
+      echo "pdlinux root passwd" > "$esc/etc/passwd"
+      ln -s /etc/passwd "$esc/etc/abs-link"
+      ln -s ../../../../etc/passwd "$esc/etc/up-link"
+      ln -s / "$esc/etc/dir-link"
+      ln -s /etc/shadow "$esc/etc/shadow-link"
+      out=$(${guest "\"$esc\"" ""} ${tests}/usr/local/bin/root_escape 2>&1) && rc=0 || rc=$?
+      echo "root_escape rc=$rc $(echo "$out" | tail -1 | cut -c1-90)"
+      [ "$rc" = 0 ] || { echo "$out"; failed=1; }
       exit $failed
     '';
   };

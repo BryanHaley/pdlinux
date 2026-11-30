@@ -8,6 +8,7 @@
 void darwin_syscalls_start(void);
 void pdlinux_register_schemes(const char *exe);
 const char *pdlinux_guest_path_in_root(const char *host, char *out, size_t size);
+const char *pdlinux_root_lookup(const char *guest, char *out, size_t size);
 
 // from now on the program's syscall instructions trap into the emulation
 void darwin_syscalls_block(void);

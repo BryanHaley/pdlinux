@@ -32,6 +32,7 @@
 #include "vmmap.h"
 #include "attrlist.h"
 #include "darwin_syscalls.h"
+#include "rootpath.h"
 #include "foreign.h"
 #include "memobj.h"
 #include "drm.h"
@@ -860,7 +861,8 @@ static const char *root_leak(const char *name, size_t n)
 	r = readlink(link, tgt, sizeof(tgt) - 1);
 	if (r > 0)
 		tgt[r] = 0;
-	char *keep = r > 0 && tgt[0] == '/' ? strdup(tgt) : NULL;
+	// only a store directory: any other absolute target is a guest path, looked up inside the root
+	char *keep = r > 0 && !strncmp(tgt, "/nix/store/", 11) ? strdup(tgt) : NULL;
 	// the table is filled once: a lost race only means the answer is looked up again
 	int slot = atomic_fetch_add(&count, 1);
 	if (slot >= 64) {
@@ -874,6 +876,7 @@ static const char *root_leak(const char *name, size_t n)
 	return keep;
 }
 
+static __thread int base_nofollow; // the caller acts on a link itself, for the lookup inside the root
 static const char *rooted_base(const char *path, char *buf, size_t size)
 {
 	char clean[4096];
@@ -954,11 +957,12 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 	char *root_buf = alloca(size);
 	const char *lead = path + 1, *slash = strchr(lead, '/');
 	const char *leak = slash || *lead ? root_leak(lead, slash ? (size_t)(slash - lead) : strlen(lead)) : NULL;
-	if (leak)
+	if (leak) {
 		snprintf(root_buf, size, "%s%s", leak, slash ? slash : "");
-	else
-		snprintf(root_buf, size, "%s%s", pd_root, path);
-	if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
+		if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
+			return host;
+	} else if (pd_root_resolve(pd_root, path, base_nofollow, root_buf, size) < 0)
+		// not in the root at all: the host's own path, as /dev and /proc are
 		return host;
 	snprintf(buf, size, "%s", root_buf);
 	return buf;
@@ -1039,6 +1043,17 @@ static const char *rooted(const char *path, char *buf, size_t size)
 	int nofollow = rooted_nofollow;
 	char fixed[4096];
 
+	// a relative path from a working directory inside the root is looked up as the guest's absolute path
+	if (path && path[0] && path[0] != '/' && pd_root) {
+		char cwd[4096], guest[4096], joined[8192];
+
+		if (getcwd(cwd, sizeof(cwd)) && (path_under(cwd, pd_root) || (pd_root_real[0] && path_under(cwd, pd_root_real)))) {
+			guest_path(cwd, guest, sizeof(guest));
+			snprintf(joined, sizeof(joined), "%s%s%s", guest, strcmp(guest, "/") ? "/" : "", path);
+			collapse(joined, fixed, sizeof(fixed));
+			path = fixed;
+		}
+	}
 	// a relative path keeps going from the working directory, a link with a guest target on the way is walked too
 	if (path && path[0] && path[0] != '/') {
 		char cwd[4096], full[8192];
@@ -1060,7 +1075,9 @@ static const char *rooted(const char *path, char *buf, size_t size)
 		return path;
 	}
 	rooted_nofollow = 0;
+	base_nofollow = nofollow;
 	const char *r = rooted_base(path, buf, size);
+	base_nofollow = 0;
 
 	if (r != buf || faccessat(AT_FDCWD, r, F_OK, nofollow ? AT_SYMLINK_NOFOLLOW : 0) == 0 || errno != ENOENT)
 		return r;
@@ -1501,6 +1518,17 @@ static int host_run(const char *prog, char *const argv[], char *const env[], cha
 		line[strcspn(line, "\n")] = 0;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// the loader's own lookups of the program, dyld and an interpreter: an absolute guest path resolved inside the root,
+// the host's path when the root does not have it
+const char *pdlinux_root_lookup(const char *guest, char *out, size_t size)
+{
+	if (!pd_root)
+		pd_root = getenv("PDLINUX_ROOT");
+	if (!pd_root || !guest || guest[0] != '/' || pd_root_resolve(pd_root, guest, 0, out, size) < 0)
+		snprintf(out, size, "%s", guest ? guest : "");
+	return out;
 }
 
 // a path of the root or the state directory as the guest names it, anything else unchanged
