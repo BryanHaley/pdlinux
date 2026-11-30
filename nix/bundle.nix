@@ -8,6 +8,17 @@ let
   run = pkgs.writeScriptBin "pdlinux-run" ''
     #!${pkgs.runtimeShell}
     set -eu
+    # --sandbox: user and mount namespaces of the program's own, see below. --sandbox-dbus also passes the host's
+    # session bus in
+    sandbox=0 dbus=0
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --sandbox) sandbox=1 ;;
+        --sandbox-dbus) sandbox=1 dbus=1 ;;
+        *) break ;;
+      esac
+      shift
+    done
     # the guest root is chosen and prepared here and nowhere else
     root=''${PDLINUX_ROOT:-${systemTree}}
     if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
@@ -29,12 +40,79 @@ let
     case $prog in
       /*) [ ! -e "$root$prog" ] || prog=$root$prog ;;
     esac
-    # the host's cwd is on the Linux volume for the guest
-    exec ${pkgs.coreutils}/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
-      TERM="''${TERM:-xterm-256color}" LANG=en_US.UTF-8 TMPDIR=/tmp PWD="/Volumes/Linux$PWD" \
-      PDLINUX_ROOTLESS=1 PDLINUX_ROOT="$root" XDG_RUNTIME_DIR="$run" PDLINUX_STATE="$run/state" \
-      ''${PDLINUX_LOG:+PDLINUX_LOG="$PDLINUX_LOG"} \
-      ${pdlinux}/bin/pdlinux "$prog" "$@"
+    bwrap=${pkgs.bubblewrap}/bin/bwrap
+    if [ $sandbox = 1 ] && ! $bwrap --unshare-user --ro-bind /nix/store /nix/store --dev /dev ${pkgs.coreutils}/bin/true 2> /dev/null; then
+      echo "pdlinux-run: no unprivileged user namespaces here, running without the sandbox" >&2
+      sandbox=0
+    fi
+    if [ $sandbox = 0 ]; then
+      # the host's cwd is on the Linux volume for the guest
+      exec ${pkgs.coreutils}/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
+        TERM="''${TERM:-xterm-256color}" LANG=en_US.UTF-8 TMPDIR=/tmp PWD="/Volumes/Linux$PWD" \
+        PDLINUX_ROOTLESS=1 PDLINUX_ROOT="$root" XDG_RUNTIME_DIR="$run" PDLINUX_STATE="$run/state" \
+        ''${PDLINUX_LOG:+PDLINUX_LOG="$PDLINUX_LOG"} \
+        ${pdlinux}/bin/pdlinux "$prog" "$@"
+    fi
+
+    # The sandbox sees the Nix store read-only, its own /dev, /tmp, /dev/shm and runtime directory, the host's home at
+    # /Users/<login> and the root at /pdlinux/root. Nothing else of the host is there, so /Volumes/Linux is the
+    # sandbox's own top.
+    uid=$(${pkgs.coreutils}/bin/id -u)
+    login=$(${pkgs.coreutils}/bin/id -un 2> /dev/null || echo "''${USER:-user}")
+    sroot=/pdlinux/root
+    xdg=/run/user/$uid
+    # The sandbox's root: the system tree read-only under a writable layer, in PDLINUX_SANDBOX_UPPER when it names a
+    # directory to keep and a fresh one for this run otherwise. The store's directories are read-only to everyone,
+    # so the layer starts with a copy of each owned by the user. An APFS volume served by libapfsrw would be one more
+    # choice here.
+    if [ -n "''${PDLINUX_SANDBOX_UPPER:-}" ]; then
+      upper=$PDLINUX_SANDBOX_UPPER keep=1
+    else
+      upper=$run/sandbox/$$ keep=0
+    fi
+    if [ ! -e "$upper/.pdlinux-dirs" ]; then
+      ${pkgs.coreutils}/bin/mkdir -p "$upper/upper" "$upper/work"
+      (cd "$root" && ${pkgs.findutils}/bin/find . -type d) | (cd "$upper/upper" && ${pkgs.findutils}/bin/xargs -d '\n' ${pkgs.coreutils}/bin/mkdir -p)
+      : > "$upper/.pdlinux-dirs"
+    fi
+    rootargs=(--overlay-src "$root" --overlay "$upper/upper" "$upper/work" "$sroot")
+    case $prog in
+      "$root"/*) prog=$sroot''${prog#"$root"} ;;
+    esac
+    home=$sroot/Users/$login
+    cwd=$home guest_cwd=/Users/$login
+    case $PWD/ in
+      "$HOME"/*) cwd=$home''${PWD#"$HOME"} guest_cwd=/Users/$login''${PWD#"$HOME"} ;;
+    esac
+    extra=()
+    bus_env=()
+    if [ $dbus = 1 ]; then
+      bus=''${DBUS_SESSION_BUS_ADDRESS:-unix:path=''${XDG_RUNTIME_DIR:-/nonexistent}/bus}
+      bus=''${bus#unix:path=}
+      bus=''${bus%%,*}
+      if [ -S "$bus" ]; then
+        extra+=(--ro-bind "$bus" "$xdg/bus")
+        bus_env=(DBUS_SESSION_BUS_ADDRESS="unix:path=$xdg/bus")
+      fi
+    fi
+    if [ -n "''${WAYLAND_DISPLAY:-}" ] && [ -S "''${XDG_RUNTIME_DIR:-}/$WAYLAND_DISPLAY" ]; then
+      extra+=(--ro-bind "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$xdg/$WAYLAND_DISPLAY")
+      bus_env+=(WAYLAND_DISPLAY="$WAYLAND_DISPLAY")
+    fi
+    rc=0
+    $bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-uts --die-with-parent \
+      --ro-bind /nix/store /nix/store --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --ro-bind-try /sys /sys \
+      --tmpfs /tmp --tmpfs /dev/shm --perms 0700 --tmpfs "$xdg" \
+      --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+      "''${rootargs[@]}" --bind "$HOME" "$home" "''${extra[@]}" --chdir "$cwd" \
+      ${pkgs.coreutils}/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME="/Users/$login" USER=root LOGNAME=root \
+        SHELL=/bin/zsh TERM="''${TERM:-xterm-256color}" LANG=en_US.UTF-8 TMPDIR=/tmp PWD="$guest_cwd" \
+        PDLINUX_ROOTLESS=1 PDLINUX_ROOT="$sroot" XDG_RUNTIME_DIR="$xdg" PDLINUX_STATE="$xdg/pdlinux/state" \
+        ''${PDLINUX_LOG:+PDLINUX_LOG="$PDLINUX_LOG"} "''${bus_env[@]}" \
+        ${pdlinux}/bin/pdlinux "$prog" "$@" || rc=$?
+    # the overlay's work directory is left with entries only the kernel's copy can remove
+    [ $keep = 1 ] || { ${pkgs.coreutils}/bin/chmod -R u+rwx "$upper" 2> /dev/null || :; ${pkgs.coreutils}/bin/rm -rf "$upper"; }
+    exit $rc
   '';
   shell = pkgs.writeScriptBin "pdlinux-shell" ''
     #!${pkgs.runtimeShell}

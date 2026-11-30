@@ -64,6 +64,22 @@ Guest state goes under `$XDG_RUNTIME_DIR/pdlinux`, or
 set anything, but `PDLINUX_ROOT` and `PD_RUN` still override the tree and the
 state directory. `nix run .#pdlinux-bundle` drops you straight into the shell.
 
+### Sandbox
+
+    pdlinux-run --sandbox /bin/zsh -l
+    pdlinux-run --sandbox-dbus some-tool
+
+`--sandbox` runs the program in user and mount namespaces of its own. It sees
+the system tree under a writable layer at its root, your home at
+`/Users/<login>`, and private `/tmp`, `/dev/shm` and runtime directories. Of
+the host it sees only the read-only Nix store, so `/Volumes/Linux` is the
+sandbox's own top. The writable layer is thrown away when the program exits,
+unless `PDLINUX_SANDBOX_UPPER` names a directory to keep it in.
+`--sandbox-dbus` also passes the host's session bus in, and a Wayland socket
+goes in whenever there is one. Where unprivileged user namespaces are missing,
+as under Docker's default profile, pdlinux-run says so and runs the program
+without the sandbox.
+
 ## Docker
 
 The image is built as a stream, so it never lands in the Nix store as a tarball:

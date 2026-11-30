@@ -876,6 +876,22 @@ static const char *root_leak(const char *name, size_t n)
 	return keep;
 }
 
+// a file to be made in a directory of the root that can be written, as a sandbox's root or the home bound into it:
+// the host has nothing at that path either
+static int root_new_file(const char *path, const char *host, char *out, size_t size)
+{
+	char dir[4096], hostdir[4096];
+	const char *slash = strrchr(path, '/');
+
+	if (!slash || slash == path || (size_t)(slash - path) >= sizeof(dir) || faccessat(AT_FDCWD, host, F_OK, AT_SYMLINK_NOFOLLOW) == 0)
+		return 0;
+	memcpy(dir, path, (size_t)(slash - path));
+	dir[slash - path] = 0;
+	if (pd_root_resolve(pd_root, dir, 0, hostdir, sizeof(hostdir)) != 0 || access(hostdir, W_OK) != 0)
+		return 0;
+	return snprintf(out, size, "%s%s", hostdir, slash) < (int)size;
+}
+
 static __thread int base_nofollow; // the caller acts on a link itself, for the lookup inside the root
 static const char *rooted_base(const char *path, char *buf, size_t size)
 {
@@ -961,7 +977,7 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 		snprintf(root_buf, size, "%s%s", leak, slash ? slash : "");
 		if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
 			return host;
-	} else if (pd_root_resolve(pd_root, path, base_nofollow, root_buf, size) < 0)
+	} else if (pd_root_resolve(pd_root, path, base_nofollow, root_buf, size) < 0 && !root_new_file(path, host, root_buf, size))
 		// not in the root at all: the host's own path, as /dev and /proc are
 		return host;
 	snprintf(buf, size, "%s", root_buf);
