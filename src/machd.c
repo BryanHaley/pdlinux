@@ -898,6 +898,35 @@ static void release_task(int ti)
 	memset(t, 0, sizeof(*t));
 }
 
+// a process that has ended but whose parent has not collected it still answers kill(pid, 0): it is gone when it
+// is a zombie with no thread left (a zombie leader with threads running is still the process)
+static int process_gone(int pid)
+{
+	char path[64], line[512];
+	FILE *f;
+
+	if (kill(pid, 0) != 0)
+		return errno == ESRCH;
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	if (!(f = fopen(path, "r")))
+		return errno == ENOENT;
+	char *r = fgets(line, sizeof(line), f);
+	fclose(f);
+	char *p = r ? strrchr(line, ')') : NULL;
+	if (!p || (p[2] != 'Z' && p[2] != 'X'))
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	DIR *d = opendir(path);
+	int threads = 0;
+	struct dirent *e;
+
+	while (d && (e = readdir(d)))
+		threads += e->d_name[0] != '.';
+	if (d)
+		closedir(d);
+	return threads <= 1;
+}
+
 // tasks whose process is gone and that no connection is attached to; an exec briefly has no connection
 // but the process is still there, so only a vanished process counts
 static void reap_tasks(void)
@@ -910,7 +939,7 @@ static void reap_tasks(void)
 		int attached = 0;
 		for (int c = 0; c < conn_cap && !attached; c++)
 			attached = conn_task[c] == i;
-		if (attached || kill(tasks[i].pid, 0) == 0 || errno != ESRCH)
+		if (attached || !process_gone(tasks[i].pid))
 			continue;
 		release_task(i);
 		released = 1;
