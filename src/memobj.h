@@ -21,4 +21,8 @@ int memobj_open_path(const char *path);
 // maps an entry, or anonymous memory for a null name, into this process; a Mach error or 0
 int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint64_t offset, int prot, int max_prot);
 
+// mach_vm_remap within this process: size bytes at source appear at *address too. A shared mapping gives the same
+// pages, other memory is copied. A Mach error or 0
+int memobj_remap(uint64_t source, uint64_t *address, uint64_t size, int flags, int copy);
+
 #endif

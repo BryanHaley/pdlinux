@@ -571,6 +571,38 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->address = address;
 		return MACH_MSG_SUCCESS;
 	}
+	case 4813: { // mach_vm_remap(task, &address, size, mask, flags, src_task, src_address, copy, &cur, &max, inherit)
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
+		const uint8_t *p = b + 4 + 12 + sizeof(struct ndr_record);
+		uint64_t address, size, source;
+		int32_t flags, copying;
+		int kr;
+
+		memcpy(&address, p, 8);
+		memcpy(&size, p + 8, 8);
+		memcpy(&flags, p + 24, 4);
+		memcpy(&source, p + 28, 8);
+		memcpy(&copying, p + 36, 4);
+		kr = memobj_remap(source, &address, size, flags, copying);
+		if (kr != 0)
+			return reply_simple(buf, &copy, kr);
+		struct __attribute__((packed)) {
+			struct msg_header head;
+			struct ndr_record ndr;
+			int32_t ret;
+			uint64_t address;
+			int32_t cur, max;
+		} *r = buf;
+		memset(r, 0, sizeof(*r));
+		r->head.bits = MACH_MSG_TYPE_PORT_SEND_ONCE << 8;
+		r->head.size = sizeof(*r);
+		r->head.local = copy.local;
+		r->head.id = copy.id + 100;
+		r->ndr = ndr;
+		r->address = address;
+		r->cur = 3, r->max = 7; // read and write, all rights the memory could have
+		return MACH_MSG_SUCCESS;
+	}
 	case 3213: { // mach_port_request_notification(task, name, id, sync, notify): the previous right comes back as a port
 		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
 		uint32_t notify = *(const uint32_t *)(b + 4), disp = b[4 + 10];

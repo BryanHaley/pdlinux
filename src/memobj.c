@@ -240,3 +240,35 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 	*address = (uint64_t)p;
 	return 0;
 }
+
+#define VM_FLAGS_OVERWRITE 0x4000
+
+int memobj_remap(uint64_t source, uint64_t *address, uint64_t size, int flags, int copy)
+{
+	int anywhere = flags & VM_FLAGS_ANYWHERE;
+	long q;
+
+	if (size == 0 || (source & 4095))
+		return KERN_INVALID_ARGUMENT;
+	size = (size + 4095) & ~4095ull;
+#ifndef PD_ARM64
+	if (!copy && (anywhere || (flags & VM_FLAGS_OVERWRITE))) {
+		// a duplicate of a shared mapping, which Linux makes of an old size of 0
+		q = syscall(SYS_mremap, (void *)source, 0, (size_t)size, MREMAP_MAYMOVE | (anywhere ? 0 : MREMAP_FIXED),
+		            anywhere ? NULL : (void *)*address);
+		if (q != -1) {
+			*address = (uint64_t)q;
+			return 0;
+		}
+	}
+#endif
+	int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+	if (!anywhere)
+		mflags |= (flags & VM_FLAGS_OVERWRITE) ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+	q = pd_mmap(anywhere ? NULL : (void *)*address, (size_t)size, PROT_READ | PROT_WRITE, mflags, -1, 0, 0);
+	if (q < 0 && q > -4096)
+		return q == -ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	memcpy((void *)q, (const void *)source, (size_t)size);
+	*address = (uint64_t)q;
+	return 0;
+}
