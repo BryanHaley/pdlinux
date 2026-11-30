@@ -2686,7 +2686,12 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		long res = a[0] & 0xff;
 		if (res < 0 || res > 8)
 			return -EINVAL;
-		return raw(SYS_getrlimit, map[res], a[1], 0, 0, 0, 0);
+		long r = raw(SYS_getrlimit, map[res], a[1], 0, 0, 0, 0);
+		if (r == 0) // Darwin's infinity is the largest signed value, Linux's is all ones
+			for (int k = 0; k < 2; k++)
+				if (((uint64_t *)a[1])[k] == ~0ull)
+					((uint64_t *)a[1])[k] = 0x7fffffffffffffffull;
+		return r;
 	}
 	case 195: { // setrlimit: the same numbering; Darwin's infinity is the largest signed value
 		static const int map[] = { RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_AS,
