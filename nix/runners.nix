@@ -68,6 +68,11 @@ let
     for a in ${systemTree}/Applications/*; do ln -s "$a" "$out/Applications/$(basename "$a")"; done
     ln -s ${textmate-app}/TextMate.app $out/Applications/TextMate.app
   '';
+  discordCommand = pkgs.writeText "pdlinux-discord-command" ''
+    #!/bin/zsh
+    export PDLINUX_GUEST_UID="$PD_DISCORD_UID" PDLINUX_GUEST_GID="$PD_DISCORD_GID"
+    exec /usr/libexec/gui-session -u "$PD_DISCORD_UID" "$PD_DISCORD_EXEC" --disable-gpu "$@"
+  '';
   # a Mach-O program run under pdlinux on the system tree with an empty environment, in the run directory
   guest = root: extra: ''
     timeout 120 env -i PATH=/usr/bin:/bin HOME=/var/root TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=${root} ${extra} \
@@ -115,15 +120,72 @@ in
   # a PureDarwin shell in the caller's terminal with the desktop behind it: nix run .#runners.shell
   shell = pkgs.writeShellApplication {
     name = "pdlinux-shell";
-    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.sway ];
+    runtimeInputs = [ pkgs.coreutils pkgs.gawk pkgs.util-linux pkgs.sway ];
     # on x86_64 with TextMate among the applications
-    text = desktopEnv (if arm64 then systemTree else shellTree) + ''
+    text = ''
+      ulimit -c 0
+      shellRoot=${if arm64 then systemTree else shellTree}
+      discord=
+    '' + lib.optionalString (!arm64) ''
+      config=''${XDG_CONFIG_HOME:-$HOME/.config}/pdlinux
+      discord=''${PD_DISCORD_APP:-$config/Discord.app}/Contents/MacOS/Discord
+      shellRoot=''${PD_SHELL_ROOT:-$shellRoot}
+      if [ -x "$discord" ]; then
+        if [ -z "''${PD_SHELL_ROOT:-}" ] && [ -d "$config/shell-root" ]; then
+          shellRoot=$(realpath "$config/shell-root")
+        fi
+        if [ ! -r "$shellRoot/System/Library/Frameworks/CloudKit.framework/Versions/A/CloudKit" ] ||
+           [ ! -x "$shellRoot/usr/libexec/gui-session" ]; then
+          echo "Discord needs a shell root with CloudKit and gui-session" >&2
+          exit 1
+        fi
+        account=$(awk -F: '$3 == 501 { print $4 ":" $6; exit }' "$shellRoot/etc/passwd")
+        guestHome=''${account#*:}
+        case "$guestHome" in
+          /Users/*) ;;
+          *) echo "Discord needs a guest user with UID 501 and a home under /Users" >&2; exit 1 ;;
+        esac
+        export PD_DISCORD_UID=501 PD_DISCORD_GID=''${account%%:*}
+        PD_DISCORD_EXEC="/Volumes/Linux$(realpath "$discord")"
+        export PD_DISCORD_EXEC
+        if [ -z "''${WAYLAND_DISPLAY:-}" ] && [ -z "''${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
+          export XAUTHORITY="$HOME/.Xauthority"
+        fi
+        export PD_RUN=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-discord-shell-$(id -u)}
+        export PD_PRESERVE_SHM=1
+        export PD_SHELL_PATH=/var/db/pdlinux/bin
+      else
+        discord=
+      fi
+    '' + desktopEnv ''"$shellRoot"'' + ''
       export PDLINUX_LOG=$run/pdlinux.log PD_APP_LOG_DIR=$run
-    '' + lib.optionalString (!arm64) (textmatePrefs true) + ''
-      trap 'bash $desktop stop' EXIT
+      if [ -n "$discord" ]; then
+        available=$(df -Pk "$root" | awk 'END {print $4}')
+        if [ "$available" -lt 15728640 ]; then
+          echo "Discord needs at least 15 GiB of free space" >&2
+          exit 1
+        fi
+        mkdir -p "$run"
+        chmod 700 "$run"
+        exec 9>"$run/session.lock"
+        flock -n 9 || { echo "Discord shell is already running" >&2; exit 1; }
+        if [ -e "$run/pids" ]; then
+          echo "Previous session left $run/pids" >&2
+          exit 1
+        fi
+        mkdir -p "$run/pdlinux-state$guestHome"
+        install -Dm755 ${discordCommand} "$run/pdlinux-state/var/db/pdlinux/bin/discord"
+        echo "Run discord at the guest prompt"
+      fi
+    '' + lib.optionalString (!arm64) ''
+      if [ -z "$discord" ]; then
+        ${textmatePrefs true}
+      fi
+    '' + ''
+      trap 'bash "$desktop" stop 9>&-' EXIT
       trap : INT
-      bash "$desktop" start "$root"
-      PWD=$(pwd) bash "$desktop" shell
+      bash "$desktop" start "$root" 9>&-
+      PWD=$(pwd) bash "$desktop" shell 9>&-
     '';
   };
 
