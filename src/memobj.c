@@ -232,7 +232,7 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 		}
 		// a GPU entry has no file, its pages are the dma-buf the broker keeps
 		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0) {
-			pd_log("pdlinux: map of entry %x (port %u): no memory behind it, open said %s\n", name, id, strerror(errno));
+			pd_log("pdlinux: [%d] map of entry %x (port %u): no memory behind it, %s said %s\n", (int)getpid(), name, id, path, strerror(errno));
 			return KERN_INVALID_ARGUMENT;
 		}
 	}

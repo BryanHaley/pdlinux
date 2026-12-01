@@ -9,7 +9,6 @@
 #
 # DISPLAY     the X display the windows go to, with XAUTHORITY when it needs one; the window manager there places them
 # PDLINUX     the loader binary, default ./pdlinux next to this script's build
-# PD_PRESERVE_SHM  leave the shared memory names another desktop may still be using
 # PD_RUN      a private directory for sockets, state and logs, default /tmp/pdlinux-desktop-$UID
 # PD_MENUBAR  1 starts MenuBar, a bar across the top of the screen that serves the apps' menus; without it each window carries its own menu strip
 # PD_X11_COMMAND  the key that acts as Command: super (default), alt or ctrl
@@ -89,13 +88,15 @@ stop() {
 	if [ -r $run/pdlinux-machd.sock.pid ]; then
 		p=$(cat $run/pdlinux-machd.sock.pid)
 		case $p in ''|*[!0-9]*) ;; *)
+			mpid=$p
 			if [ -r /proc/$p/cmdline ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -qxF "$(readlink /proc/$p/exe 2>/dev/null) --machd $run/pdlinux-machd.sock "; then
 				kill -9 $p 2>/dev/null
 			fi;;
 		esac
 	fi
 	rm -f $pids $run/pdlinux-machd.sock $run/pdlinux-machd.sock.pid
-	[ "${PD_PRESERVE_SHM:-0}" != 0 ] || rm -f /dev/shm/pdlinux.$(id -u).*
+	# only the memory of this run's broker: another desktop's surfaces live in the same directory
+	[ -z "${mpid:-}" ] || rm -f /dev/shm/pdlinux.$(id -u).$mpid.me*
 }
 
 case ${1:-} in
@@ -104,7 +105,6 @@ start)
 	[ -x "$root/sbin/launchd" ] || { echo "desktop-x11.sh: no launchd in $root" >&2; exit 1; }
 	mkdir -p $run && chmod 700 $run
 	stop
-	[ "${PD_PRESERVE_SHM:-0}" != 0 ] || rm -f /dev/shm/pdlinux.$(id -u).*
 	# the tree's own jobs that make a desktop, argon-session (compositor, Dock, MenuBar, Terminal) and the console login,
 	# are switched off in launchd's overrides database, so the host's window manager is the only shell
 	for db in $run/pdlinux-state/var/db/launchd/org.puredarwin.launchd $run/pdlinux-state/var/db/launchd/com.apple.launchd; do

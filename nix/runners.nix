@@ -152,7 +152,6 @@ in
           export XAUTHORITY="$HOME/.Xauthority"
         fi
         export PD_RUN=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-discord-shell-$(id -u)}
-        export PD_PRESERVE_SHM=1
         export PD_SHELL_PATH=/var/db/pdlinux/bin
       else
         discord=

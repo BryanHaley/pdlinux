@@ -8,7 +8,6 @@
 # desktop.sh run APP [ARG...]   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator, or an absolute path
 #
 # PDLINUX     the loader binary, default ./pdlinux next to this script's build
-# PD_PRESERVE_SHM  leave the shared memory names another desktop may still be using
 # PD_RUN      a private directory for sockets, state and logs, default /tmp/pdlinux-desktop-$UID
 # PD_SWAY     a sway binary to start as the compositor; leave unset to use the WAYLAND_DISPLAY already running
 # PD_BACKEND  the compositor's backend: headless (default) or x11, a window on the X display in DISPLAY
@@ -123,6 +122,7 @@ stop() {
 	if [ -r $run/pdlinux-machd.sock.pid ]; then
 		p=$(cat $run/pdlinux-machd.sock.pid)
 		case $p in ''|*[!0-9]*) ;; *)
+			mpid=$p
 			if [ -r /proc/$p/cmdline ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -qxF "$(readlink /proc/$p/exe 2>/dev/null) --machd $run/pdlinux-machd.sock "; then
 				kill -9 $p 2>/dev/null
 			fi;;
@@ -138,7 +138,8 @@ stop() {
 		fi
 	done 2>/dev/null
 	rm -f $pids $run/pdlinux-machd.sock $run/pdlinux-machd.sock.pid $run/display
-	[ "${PD_PRESERVE_SHM:-0}" != 0 ] || rm -f /dev/shm/pdlinux.$(id -u).*
+	# only the memory of this run's broker: another desktop's surfaces live in the same directory
+	[ -z "${mpid:-}" ] || rm -f /dev/shm/pdlinux.$(id -u).$mpid.me*
 }
 
 case ${1:-} in
@@ -147,7 +148,6 @@ start)
 	[ -x "$root/sbin/launchd" ] || { echo "desktop.sh: no launchd in $root" >&2; exit 1; }
 	mkdir -p $run && chmod 700 $run
 	stop
-	[ "${PD_PRESERVE_SHM:-0}" != 0 ] || rm -f /dev/shm/pdlinux.$(id -u).*
 	if [ -n "${PD_SWAY:-}" ]; then
 		rm -f $run/wayland-[0-9]*
 		{ [ -z "$size" ] || printf 'output * resolution %s\n' "$size"
