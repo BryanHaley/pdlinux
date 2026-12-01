@@ -120,7 +120,8 @@ static int lookup(const char *name, struct value *v)
 	else if (!strcmp(name, "hw.nperflevels"))
 		*v = (struct value){ I32, NULL, 1 };
 	else if (!strcmp(name, "kern.secure_kernel") || !strcmp(name, "sysctl.proc_translated") ||
-	         !strcmp(name, "security.mac.lockdown_mode_state") || !strcmp(name, "kern.tcsm_available"))
+	         !strcmp(name, "security.mac.lockdown_mode_state") || !strcmp(name, "kern.tcsm_available") ||
+	         !strcmp(name, "kern.hv_vmm_present"))
 		*v = (struct value){ I32, NULL, 0 };
 	else if (!strcmp(name, "kern.memorystatus_vm_pressure_level"))
 		*v = (struct value){ I32, NULL, 1 }; // normal
