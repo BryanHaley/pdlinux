@@ -71,7 +71,12 @@ let
   discordCommand = pkgs.writeText "pdlinux-discord-command" ''
     #!/bin/zsh
     export PDLINUX_GUEST_UID="$PD_DISCORD_UID" PDLINUX_GUEST_GID="$PD_DISCORD_GID"
-    exec /usr/libexec/gui-session -u "$PD_DISCORD_UID" "$PD_DISCORD_EXEC" --disable-gpu "$@"
+    if [ "''${PD_DISCORD_GPU:-0}" = 1 ]; then
+      set -- --default-tile-width=2048 --default-tile-height=2048 "$@"
+    else
+      set -- --disable-gpu "$@"
+    fi
+    exec /usr/libexec/gui-session -u "$PD_DISCORD_UID" "$PD_DISCORD_EXEC" "$@"
   '';
   # a Mach-O program run under pdlinux on the system tree with an empty environment, in the run directory
   guest = root: extra: ''
