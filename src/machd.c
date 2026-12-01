@@ -38,8 +38,10 @@ struct msg {
 	uint8_t data[]; // the wire form, with port fields holding port ids and the right each carries
 };
 
+enum { RECEIVE_DEAD = -1, RECEIVE_IN_TRANSIT = -2 };
+
 struct port {
-	int used, receiver; // receiver task, -1 once the receive right is gone
+	int used, receiver; // task that owns the receive right, or one of the states above
 	int is_set, sets[MAX_PORT_SETS]; // a port set, or the sets a port belongs to, 0 for none
 	int notify_dead; // a port that gets a dead name notification when this one loses its receiver, 0 for none
 	int dead_task; // the task that asked for it: it hears of the name going away first
@@ -224,7 +226,8 @@ static int take(struct task *t, uint32_t name, int disp, int *result)
 		e->rights &= ~RIGHT_RECEIVE;
 		if (!e->rights)
 			e->port = 0;
-		ports[port].receiver = -1;
+		ports[port].receiver = RECEIVE_IN_TRANSIT;
+		memset(ports[port].sets, 0, sizeof(ports[port].sets));
 		*result = MACHD_PORT_RECEIVE;
 		return port;
 	}
@@ -480,6 +483,21 @@ static void name_deleted(int ti, int port, uint32_t name)
 	queue_msg(n, 65, body, sizeof(body), 0);
 }
 
+static void free_queue(struct port *p);
+static void send_dead_name(int dead);
+
+static void drop_receive_in_transit(int port)
+{
+	struct port *p = &ports[port];
+
+	if (p->receiver != RECEIVE_IN_TRANSIT)
+		return;
+	p->receiver = RECEIVE_DEAD;
+	if (p->notify_dead)
+		send_dead_name(port);
+	free_queue(p);
+}
+
 // the rights a message that is thrown away was carrying
 static void drop_msg_rights(const struct msg *m)
 {
@@ -503,6 +521,8 @@ static void drop_msg_rights(const struct msg *m)
 						unref_sends((int)id, 1);
 					else if (d[10] == MACHD_PORT_SEND_ONCE)
 						send_once_dropped((int)id);
+					else if (d[10] == MACHD_PORT_RECEIVE)
+						drop_receive_in_transit((int)id);
 				}
 				d += 12;
 			} else
@@ -606,8 +626,12 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	if (!machd_msg_fits(w->msg, w->msg_size, w->ool_size))
 		return MACHD_SEND_INVALID_TYPE;
 	// both rights are checked before either is taken, so a refused send leaves them as they were
-	if (!can_take(t, h->remote, (int)(h->bits & 0x1f)))
+	if (!can_take(t, h->remote, (int)(h->bits & 0x1f))) {
+		if (btrace)
+			fprintf(stderr, "machd: pid %d send id %d refused at name %x disposition %u\n",
+			        t->dpid, h->id, h->remote, h->bits & 0x1f);
 		return MACHD_SEND_INVALID_DEST;
+	}
 	if (h->local && (h->bits >> 8 & 0x1f) && !can_take(t, h->local, (int)(h->bits >> 8 & 0x1f)))
 		return MACHD_SEND_INVALID_REPLY;
 	int dest = take(t, h->remote, (int)(h->bits & 0x1f), &dresult);
@@ -620,7 +644,11 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 			unref_sends(dest, 1);
 		return kr;
 	}
-	if (ports[dest].receiver < 0) {
+	// a receive right carried by a queued message can still have messages sent to it
+	if (ports[dest].receiver == RECEIVE_DEAD) {
+		if (btrace)
+			fprintf(stderr, "machd: pid %d send id %d refused at port %d with no receiver\n",
+			        t->dpid, h->id, dest);
 		if (dresult == MACHD_PORT_SEND)
 			unref_sends(dest, 1);
 		return MACHD_SEND_INVALID_DEST;
@@ -740,7 +768,8 @@ static void destroy_receive(struct task *t, struct entry *e)
 			uint8_t disposition, type;
 		} __attribute__((packed)) body = { 1, (uint32_t)e->port, 0, 0, MACHD_PORT_RECEIVE, 0 };
 		p->notify_destroyed = 0;
-		p->receiver = -1;
+		p->receiver = RECEIVE_IN_TRANSIT;
+		memset(p->sets, 0, sizeof(p->sets));
 		e->rights &= ~RIGHT_RECEIVE;
 		if (!e->rights)
 			e->port = 0;
@@ -759,7 +788,7 @@ static void destroy_receive(struct task *t, struct entry *e)
 			waiters[i--] = waiters[--nwaiters];
 		}
 	}
-	p->receiver = -1;
+	p->receiver = RECEIVE_DEAD;
 	free_queue(p);
 	e->rights &= ~RIGHT_RECEIVE;
 	if (!e->rights)
