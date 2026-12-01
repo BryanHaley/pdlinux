@@ -7,7 +7,7 @@ let
   # manager with PureDarwin's X11 backend (PD_X11=0 for sway in an X11 window instead), else a headless sway
   desktopEnv = root: ''
     root=${root}
-    run=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-desktop-$(id -u)}
+    run=''${PD_RUN:-''${XDG_STATE_HOME:-$HOME/.local/state}/pdlinux/desktop}
     export PD_RUN=$run PD_ROOT=$root PD_OBJC_UNRECOGNIZED=continue PDLINUX=${pdlinux}/bin/pdlinux
     # the host programs the guest may run: TextMate's bundle commands are Ruby
     export PDLINUX_HOST_ALLOW="''${PDLINUX_HOST_ALLOW:-ruby}"
@@ -160,7 +160,7 @@ in
         if [ -z "''${WAYLAND_DISPLAY:-}" ] && [ -z "''${XAUTHORITY:-}" ] && [ -r "$HOME/.Xauthority" ]; then
           export XAUTHORITY="$HOME/.Xauthority"
         fi
-        export PD_RUN=''${PD_RUN:-''${XDG_RUNTIME_DIR:-/tmp}/pdlinux-discord-shell-$(id -u)}
+        export PD_RUN=''${PD_RUN:-''${XDG_STATE_HOME:-$HOME/.local/state}/pdlinux/discord-shell}
         export PD_SHELL_PATH=/var/db/pdlinux/bin
       else
         discord=
