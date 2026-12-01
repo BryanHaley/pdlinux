@@ -3,7 +3,8 @@
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 #
 # desktop-x11.sh start ROOT     boot ROOT, nothing of the PureDarwin desktop shell starts: no Dock, no Finder desktop, no wallpaper
-# desktop-x11.sh shell [ARG...]   zsh -l in the foreground on this terminal, the guest's own environment
+# desktop-x11.sh shell [ARG...]   zsh -l in the foreground on this terminal, the guest's own environment, as the tree's default
+#             user (UID 501) unless PD_SHELL_USER names another account or is root
 # desktop-x11.sh stop           end what start began
 # desktop-x11.sh run APP [ARG...]   start one more app, a path under ROOT such as Applications/Calculator.app/Contents/MacOS/Calculator, or an absolute path
 #
@@ -38,6 +39,22 @@ guestenv() { # root, then the extra NAME=value pairs
 	env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
 		TERM=xterm-256color LANG=en_US.UTF-8 TMPDIR=/tmp PDLINUX_ROOTLESS=1 PDLINUX_ROOT=$1 XDG_RUNTIME_DIR=$run \
 		DISPLAY=${DISPLAY:?set DISPLAY} PD_WINDOWSERVER=x11 ${keep[@]+"${keep[@]}"} "${@:2}"
+}
+
+# the account the shell runs as: PD_SHELL_USER names one, the default is the tree's UID 501 account, and root (or a tree
+# without one) keeps the shell root's. Sets acct, acct_uid, acct_gid and acct_home
+shell_account() { # root
+	local line want=${PD_SHELL_USER:-}
+	[ "$want" != root ] || return 1
+	if [ -n "$want" ]; then
+		line=$(awk -F: -v n="$want" '$1 == n { print; exit }' "$1/etc/passwd" 2>/dev/null)
+		[ -n "$line" ] || { echo "$(basename "$0"): no account $want in $1/etc/passwd" >&2; exit 1; }
+	else
+		line=$(awk -F: '$3 == 501 { print; exit }' "$1/etc/passwd" 2>/dev/null)
+	fi
+	[ -n "$line" ] || return 1
+	IFS=: read -r acct _ acct_uid acct_gid _ acct_home _ <<< "$line"
+	[ "$acct_uid" != 0 ]
 }
 
 launch() { # root app, a path under root or an absolute one
@@ -137,7 +154,18 @@ shell)
 	root=${PD_ROOT:?set PD_ROOT to the tree given to start}
 	shift
 	# the host's cwd is on the Linux volume for the guest, and the terminal stays free of diagnostics and app output
-	guestenv "$root" PWD="/Volumes/Linux$PWD" PDLINUX_LOG="${PDLINUX_LOG:-$run/pdlinux.log}" PD_APP_LOG_DIR="${PD_APP_LOG_DIR:-$run}" PATH=/bin:/sbin:/usr/bin:/usr/sbin "$loader" "$root/bin/zsh" -l "$@"
+	# as the tree's default user, in that user's gui domain when the tree has one, so what the shell starts reaches the
+	# user's LaunchAgents; PD_SHELL_USER=root keeps root
+	if shell_account "$root"; then
+		mkdir -p "$run/pdlinux-state$acct_home"
+		wrap=()
+		[ ! -x "$root/usr/libexec/gui-session" ] || wrap=("$root/usr/libexec/gui-session" -u "$acct_uid")
+		guestenv "$root" PWD="/Volumes/Linux$PWD" PDLINUX_LOG="${PDLINUX_LOG:-$run/pdlinux.log}" PD_APP_LOG_DIR="${PD_APP_LOG_DIR:-$run}" PATH=/bin:/sbin:/usr/bin:/usr/sbin \
+			HOME=$acct_home USER=$acct LOGNAME=$acct PDLINUX_GUEST_UID=$acct_uid PDLINUX_GUEST_GID=$acct_gid \
+			"$loader" ${wrap[@]+"${wrap[@]}"} "$root/bin/zsh" -l "$@"
+	else
+		guestenv "$root" PWD="/Volumes/Linux$PWD" PDLINUX_LOG="${PDLINUX_LOG:-$run/pdlinux.log}" PD_APP_LOG_DIR="${PD_APP_LOG_DIR:-$run}" PATH=/bin:/sbin:/usr/bin:/usr/sbin "$loader" "$root/bin/zsh" -l "$@"
+	fi
 	;;
 open-url)
 	# a link the host handed to the handler registered above: the app that declared its scheme gets it as an argument

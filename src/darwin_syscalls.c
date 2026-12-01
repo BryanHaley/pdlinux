@@ -455,7 +455,8 @@ int rootless(void)
 
 // rootless, the host user is Darwin's root unless PDLINUX_GUEST_UID and PDLINUX_GUEST_GID name an ordinary user,
 // for programs that refuse to run as root
-static long guest_uid = -1, guest_gid = -1;
+// a setuid program runs with the effective user set apart from the real one, as sudo needs
+static long guest_uid = -1, guest_gid = -1, guest_euid = -1;
 
 static long guest_id(const char *name)
 {
@@ -468,9 +469,23 @@ int rootless_session(void)
 	return rootless();
 }
 
+static long ruid_cur(void)
+{
+	return guest_uid >= 0 ? guest_uid : guest_id("PDLINUX_GUEST_UID");
+}
+
+static long euid_cur(void)
+{
+	if (guest_euid >= 0)
+		return guest_euid;
+	const char *v = getenv("PDLINUX_GUEST_EUID");
+	return v && *v ? strtol(v, NULL, 10) : ruid_cur();
+}
+
+// the files and processes of the host user are the effective user's, so a setuid program sees its files as root's
 long uid_out(long uid)
 {
-	return rootless() && uid == (long)getuid() ? (guest_uid >= 0 ? guest_uid : guest_id("PDLINUX_GUEST_UID")) : uid;
+	return rootless() && uid == (long)getuid() ? euid_cur() : uid;
 }
 
 long gid_out(long gid)
@@ -480,15 +495,42 @@ long gid_out(long gid)
 
 static long rootless_setid(long number, uint32_t id)
 {
-	long uid = uid_out(getuid());
-	long current = number == 23 ? uid : gid_out(getgid());
+	long euid = euid_cur(), ruid = ruid_cur();
 
-	if (uid != 0 && id != current)
+	if (number == 23) {
+		if (euid == 0)
+			guest_uid = guest_euid = id;
+		else if ((long)id == ruid || (long)id == euid)
+			guest_euid = id;
+		else
+			return -EPERM;
+		return 0;
+	}
+	if (euid != 0 && id != (uint32_t)gid_out(getgid()))
 		return -EPERM;
-	if (number == 23)
-		guest_uid = id;
-	else
-		guest_gid = id;
+	guest_gid = id;
+	return 0;
+}
+
+// seteuid and setreuid: root may set either to anything, others only to what they already are
+static long rootless_seteuid(long number, uint32_t r, uint32_t e)
+{
+	long ru = ruid_cur(), eu = euid_cur();
+	int priv = eu == 0 || ru == 0;
+
+	if (number == 183) {
+		if (!priv && (long)e != ru && (long)e != eu)
+			return -EPERM;
+		guest_uid = ru;
+		guest_euid = e;
+		return 0;
+	}
+	if (r != (uint32_t)-1 && !priv && (long)r != ru && (long)r != eu)
+		return -EPERM;
+	if (e != (uint32_t)-1 && !priv && (long)e != ru && (long)e != eu)
+		return -EPERM;
+	guest_uid = r != (uint32_t)-1 ? (long)r : ru;
+	guest_euid = e != (uint32_t)-1 ? (long)e : eu;
 	return 0;
 }
 
@@ -1872,6 +1914,32 @@ static long link_target_read(long number, long a0, long a1, long a2, long a3)
 	return (long)len;
 }
 
+// a program that runs with root as its effective user: one with the setuid bit that the host user owns, or one the tree
+// lists in /etc/pdlinux-setuid, as the store keeps no setuid bit. Rootless, root is only a name for the host user
+static int setuid_root_exec(const char *target)
+{
+	struct stat st, ls;
+	char lb[4096], line[4096], hb[4096];
+	int hit = 0;
+
+	if (!rootless() || stat(target, &st) != 0)
+		return 0;
+	if ((st.st_mode & S_ISUID) && st.st_uid == getuid())
+		return 1;
+	FILE *f = fopen(rooted("/etc/pdlinux-setuid", lb, sizeof(lb)), "r");
+	if (!f)
+		return 0;
+	while (!hit && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		if (line[0] != '/')
+			continue;
+		if (stat(rooted(line, hb, sizeof(hb)), &ls) == 0 && ls.st_dev == st.st_dev && ls.st_ino == st.st_ino)
+			hit = 1;
+	}
+	fclose(f);
+	return hit;
+}
+
 // execve: a Darwin program runs again through this loader, which maps it fresh; Linux programs and scripts are sorted out there
 static long darwin_execve(const char *path, char **argv, char **envp)
 {
@@ -1922,9 +1990,10 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	nargv[at++] = (char *)target;
 	for (int k = 1; k < argc; k++)
 		nargv[at++] = argv[k];
-	// a job's setuid and setgid follow it into the new loader
-	char uid[48], gid[48];
-	snprintf(uid, sizeof(uid), "PDLINUX_GUEST_UID=%ld", guest_uid);
+	// a job's setuid and setgid follow it into the new loader, a setuid program's effective user is root's
+	char uid[48], gid[48], euid[48];
+	snprintf(uid, sizeof(uid), "PDLINUX_GUEST_UID=%ld", rootless() ? ruid_cur() : guest_uid);
+	snprintf(euid, sizeof(euid), "PDLINUX_GUEST_EUID=%ld", setuid_root_exec(target) ? 0L : euid_cur());
 	snprintf(gid, sizeof(gid), "PDLINUX_GUEST_GID=%ld", guest_gid);
 	// what the loader itself needs stays in the environment, whatever the program passes on
 	static const char *const keep[] = {
@@ -1934,14 +2003,20 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	int envc = 0;
 	while (envp && envp[envc])
 		envc++;
-	char **nenv = calloc((size_t)envc + sizeof(keep) / sizeof(keep[0]) + 3, sizeof(char *));
+	char **nenv = calloc((size_t)envc + sizeof(keep) / sizeof(keep[0]) + 4, sizeof(char *));
 	int ne = 0;
-	if (guest_uid >= 0)
+	if (rootless()) {
 		nenv[ne++] = uid;
+		nenv[ne++] = euid;
+	} else if (guest_uid >= 0) {
+		nenv[ne++] = uid;
+	}
 	if (guest_gid >= 0)
 		nenv[ne++] = gid;
 	for (int k = 0; k < envc; k++) {
-		if ((guest_uid >= 0 && !strncmp(envp[k], "PDLINUX_GUEST_UID=", sizeof("PDLINUX_GUEST_UID=") - 1)) ||
+		if (rootless() && !strncmp(envp[k], "PDLINUX_GUEST_EUID=", sizeof("PDLINUX_GUEST_EUID=") - 1))
+			continue;
+		if (((guest_uid >= 0 || rootless()) && !strncmp(envp[k], "PDLINUX_GUEST_UID=", sizeof("PDLINUX_GUEST_UID=") - 1)) ||
 		    (guest_gid >= 0 && !strncmp(envp[k], "PDLINUX_GUEST_GID=", sizeof("PDLINUX_GUEST_GID=") - 1)))
 			continue;
 		nenv[ne++] = envp[k];
@@ -2449,7 +2524,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_close, a[0], 0, 0, 0, 0, 0);
 	}
 	case 20: return pid_out(raw(SYS_getpid, 0, 0, 0, 0, 0, 0));
-	case 24: return uid_out(getuid());
+	case 24: return rootless() ? ruid_cur() : getuid();
 	case 25: return uid_out(geteuid());
 	case 43: return gid_out(getegid());
 	case 47: return gid_out(getgid());
@@ -2467,9 +2542,14 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return n;
 	}
 	// setuid and setgid change the guest identity without changing the host credentials
-	case 23: case 181: case 182: case 183:
-		if (rootless())
+	case 23: case 181: case 182: case 183: case 126: case 127:
+		if (rootless()) {
+			if (number == 126 || number == 183)
+				return rootless_seteuid(number, (uint32_t)a[0], (uint32_t)a[1]);
 			return number == 23 || number == 181 ? rootless_setid(number, (uint32_t)a[0]) : 0;
+		}
+		if (number == 126 || number == 127)
+			return raw(number == 126 ? SYS_setreuid : SYS_setregid, a[0], a[1], 0, 0, 0, 0);
 		return raw(number == 23 ? SYS_setuid : number == 181 ? SYS_setgid : number == 182 ? SYS_setresgid : SYS_setresuid,
 		           number >= 182 ? -1 : a[0], a[0], -1, 0, 0, 0);
 	case 33: return raw(SYS_faccessat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
