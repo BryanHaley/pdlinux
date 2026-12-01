@@ -3746,10 +3746,12 @@ void darwin_syscalls_start(void)
 	sigaddset(&sys, SIGBUS);
 	sigprocmask(SIG_UNBLOCK, &sys, NULL);
 #ifndef PD_ARM64
-	static char altstack[256 * 1024];
+	static char altstack[TRAP_STACK];
 	stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
 	if (sigaltstack(&ss, NULL) != 0)
 		perror("pdlinux: sigaltstack");
+	else
+		darwin_set_trap_stack(altstack);
 #endif
 	struct kernel_sigaction ksa = {
 #ifdef PD_ARM64

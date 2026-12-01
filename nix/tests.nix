@@ -17,7 +17,7 @@ let
   statics = lib.optionals arm64 [ "hello_a64" "hello_jit_a64" "hello_page_a64" ];
   # the arm64e one has pointer authentication instructions of its own
   staticsE = lib.optionals arm64 [ "hello_pac_a64" ];
-  dynamics = [ "memobj_test" "memobj_stress" "kqueue_race" "notifytest" "ipcedge" "syscalledge" "taskports" "root_escape" "sandbox_test" ] ++ lib.optionals arm64 [
+  dynamics = [ "memobj_test" "memobj_stress" "kqueue_race" "notifytest" "ipcedge" "syscalledge" "taskports" "root_escape" "sandbox_test" "sigaltnest" ] ++ lib.optionals arm64 [
     "hello_dyld" "hello_threads" "hello_cond" "hello_dispatch" "hello_timer" "hello_ipc"
     "hello_pthread_exit" "hello_ucontext" "condstress"
   ];

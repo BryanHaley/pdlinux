@@ -219,10 +219,16 @@ static const int reg_of[18] = { REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RDI, REG
 
 // the handler runs with %rbp on a two-word record of the interrupted frame, so a frame-pointer walk goes on from the
 // handler into the code that was interrupted, as it does through Darwin's _sigtramp
-void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t newsp);
+// a handler run off the trap stack has the host's signal stack cut to end below this frame first, from the handler's
+// stack, as the kernel refuses the change while on it: a nested signal then lands under the delivering frame, not on it
+struct handoff { stack_t ss; volatile char *selector; };
+void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t newsp, struct handoff *ho);
 __asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,@function\npdlinux_call_handler:\n"
-        "	push %rbp\n	push %rbx\n	mov %rsp, %rbx\n	mov %rdi, %rax\n	mov %rsi, %rdi\n	mov %rdx, %rsi\n"
-        "	mov %rcx, %rdx\n	mov %r8, %rbp\n	test %r9, %r9\n	jz 1f\n	mov %r9, %rsp\n1:	and $-16, %rsp\n"
+        "	push %rbp\n	push %rbx\n	mov %rsp, %rbx\n	push %rdi\n	push %rsi\n	push %rdx\n	push %rcx\n"
+        "	mov %r8, %rbp\n	test %r9, %r9\n	jz 1f\n	mov %r9, %rsp\n1:	and $-16, %rsp\n"
+        "	mov 24(%rbx), %rdi\n	cmpq $0, 16(%rdi)\n	je 2f\n	xor %esi, %esi\n	mov $131, %eax\n	syscall\n"
+        "2:	mov 24(%rbx), %rdi\n	mov 24(%rdi), %rdi\n	movb $1, (%rdi)\n"
+        "	mov -8(%rbx), %rax\n	mov -16(%rbx), %rdi\n	mov -24(%rbx), %rsi\n	mov -32(%rbx), %rdx\n"
         "	call *%rax\n	mov %rbx, %rsp\n	pop %rbx\n	pop %rbp\n	ret\n.size pdlinux_call_handler,.-pdlinux_call_handler\n");
 
 #endif
@@ -340,9 +346,18 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 #ifdef PD_ARM64
 	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
 #else
-	dispatch_selector = SELECTOR_BLOCK;
-	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake, newsp);
+	struct handoff ho = { .selector = &dispatch_selector };
+	stack_t host_ss = { 0 };
+	if (newsp && darwin_on_trap_stack((uint64_t)&info) && sigaltstack(NULL, &host_ss) == 0) {
+		ho.ss.ss_sp = darwin_trap_stack();
+		ho.ss.ss_size = (((uint64_t)&ho - 4096) & ~15ull) - (uint64_t)ho.ss.ss_sp;
+	}
+	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, fake, newsp, &ho);
 	dispatch_selector = SELECTOR_ALLOW;
+	if (ho.ss.ss_size) {
+		host_ss.ss_flags = 0; // a nested delivery's cut is put back as it was found
+		sigaltstack(&host_ss, NULL);
+	}
 #endif
 
 	// what the handler changed goes back into the frame the kernel resumes from: registers, floats, the mask

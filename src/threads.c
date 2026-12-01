@@ -29,7 +29,6 @@
 // libpthread passes its own stack and pthread_t with this flag, as it always does now
 #define PTHREAD_START_CUSTOM 0x01000000
 #define REDZONE 128
-#define TRAP_STACK (256 * 1024)
 
 extern __thread volatile char dispatch_selector;
 extern char pdlinux_allowed_start[], pdlinux_allowed_end[];
@@ -89,6 +88,7 @@ static __thread int leave_ready;
 static __thread uint64_t leave_stack, leave_size;
 #ifndef PD_ARM64
 static __thread void *trap_stack;
+static __thread int trap_stack_static;
 #endif
 
 static void thread_leave(void)
@@ -100,7 +100,7 @@ static void thread_leave(void)
 	stack_t off = { .ss_flags = SS_DISABLE };
 
 	sigaltstack(&off, NULL);
-	if (trap_stack)
+	if (trap_stack && !trap_stack_static)
 		munmap(trap_stack, TRAP_STACK);
 	trap_stack = NULL;
 #endif
@@ -114,6 +114,20 @@ int darwin_on_trap_stack(uint64_t sp)
 {
 	return trap_stack && sp >= (uint64_t)trap_stack && sp < (uint64_t)trap_stack + TRAP_STACK;
 }
+
+#ifndef PD_ARM64
+// the main thread's signal stack is a static one of the same size
+void darwin_set_trap_stack(void *base)
+{
+	trap_stack = base;
+	trap_stack_static = 1;
+}
+
+void *darwin_trap_stack(void)
+{
+	return trap_stack;
+}
+#endif
 
 int darwin_thread_trap_setup(void)
 {
