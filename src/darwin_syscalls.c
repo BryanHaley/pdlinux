@@ -857,6 +857,18 @@ static const char *guest_path(const char *host, char *out, size_t size)
 	return out;
 }
 
+// a host path as the guest names it, one outside the root and the state directory on the Linux volume
+const char *pdlinux_guest_path(const char *host, char *out, size_t size)
+{
+	char tmp[4096];
+
+	if (!pd_root)
+		pd_root = getenv("PDLINUX_ROOT");
+	const char *g = guest_path(host, tmp, sizeof(tmp));
+	snprintf(out, size, "%s", g);
+	return out;
+}
+
 // where a guest path really is, for a relative one the working directory is looked at too
 static int on_linux_volume(const char *host_path)
 {

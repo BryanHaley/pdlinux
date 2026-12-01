@@ -26,6 +26,7 @@
 #include "arch.h"
 #include "sysinfo.h"
 #include "foreign.h"
+#include "darwin_syscalls.h"
 
 long uid_out(long uid);
 long gid_out(long gid);
@@ -715,6 +716,11 @@ static int program_path(long pid, char *out, size_t size)
 	size_t rl = root ? strlen(root) : 0;
 	if (rl && !strncmp(arg, root, rl) && (arg[rl] == '/' || arg[rl] == 0))
 		arg += rl;
+	else if (arg[0] == '/') {
+		// a program outside the root is on the Linux volume
+		pdlinux_guest_path(arg, out, size);
+		return 0;
+	}
 	snprintf(out, size, "%s", *arg ? arg : "/");
 	return 0;
 }

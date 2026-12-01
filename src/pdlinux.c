@@ -244,7 +244,7 @@ static uint64_t *build_stack(int argc, char **argv, char **envp, const char *exe
 	// dyld finds @executable_path and @loader_path libraries through this, so it names the file as the guest does
 	char real[4096], guest[4096];
 	const char *ep = realpath(exec_path, real) ? real : exec_path;
-	pdlinux_guest_path_in_root(ep, guest, sizeof(guest));
+	pdlinux_guest_path(ep, guest, sizeof(guest));
 	snprintf(apple_path, sizeof(apple_path), "executable_path=%s", guest);
 
 	size_t words = 1 + 1 + (size_t)argc + 1 + envc + 1 + 1 + 1;
