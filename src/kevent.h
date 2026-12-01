@@ -36,6 +36,7 @@ void darwin_workq_kevent(const struct kevent_qos_s *events, int n);
 void darwin_workq_workloop(uint64_t id, const struct kevent_qos_s *events, int n, uint32_t qos);
 long darwin_kevent_id(uint64_t id, const struct kevent_qos_s *changes, int nchanges, struct kevent_qos_s *out, int nout);
 void darwin_kevent_fd_closed(int fd);
+void darwin_kevent_fd_dup(int from, int to);
 void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *changes, int nchanges);
 
 #endif

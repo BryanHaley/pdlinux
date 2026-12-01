@@ -756,12 +756,28 @@ void darwin_kevent_fd_closed(int fd)
 		    (KN(i).ev.filter == EVFILT_READ || KN(i).ev.filter == EVFILT_WRITE || KN(i).ev.filter == EVFILT_VNODE))
 			knote_free(&KN(i));
 	// a closed kqueue descriptor is no kqueue any more: its number is the next socket's and poll must not skip it
+	// the kqueue lives while a descriptor of it does: a dup of the descriptor is the same kqueue
 	if (fd >= 0 && fd < MAX_KQ_FD && kq_of_fd[fd]) {
-		for (int i = 0; i < NKNOTES; i++)
-			if (KN(i).used && KN(i).kq == kq_of_fd[fd])
-				knote_free(&KN(i));
+		int kq = kq_of_fd[fd], others = 0;
+
 		kq_of_fd[fd] = 0;
+		for (int f = 0; f < MAX_KQ_FD && !others; f++)
+			others = kq_of_fd[f] == kq;
+		if (!others)
+			for (int i = 0; i < NKNOTES; i++)
+				if (KN(i).used && KN(i).kq == kq)
+					knote_free(&KN(i));
 	}
+	pthread_mutex_unlock(&kq_lock);
+}
+
+// a descriptor made by dup, dup2 or F_DUPFD of one that may be a kqueue: the same kqueue
+void darwin_kevent_fd_dup(int from, int to)
+{
+	if (from < 0 || from >= MAX_KQ_FD || to < 0 || to >= MAX_KQ_FD)
+		return;
+	pthread_mutex_lock(&kq_lock);
+	kq_of_fd[to] = kq_of_fd[from];
 	pthread_mutex_unlock(&kq_lock);
 }
 

@@ -1979,11 +1979,15 @@ static long stat_into(int dirfd, const char *path, int flags, struct darwin_stat
 static long darwin_fcntl(long fd, long cmd, long arg)
 {
 	switch (cmd) {
-	case 0: return raw(SYS_fcntl, fd, F_DUPFD, arg, 0, 0, 0);
+	case 0: case 67: {
+		long r = raw(SYS_fcntl, fd, cmd ? F_DUPFD_CLOEXEC : F_DUPFD, arg, 0, 0, 0);
+		if (r >= 0)
+			darwin_kevent_fd_dup((int)fd, (int)r);
+		return r;
+	}
 	case 101: return 0; // F_SPECULATIVE_READ: a read-ahead hint
 	case 1: case 2: case 3: return raw(SYS_fcntl, fd, cmd, arg, 0, 0, 0);
 	case 4: return raw(SYS_fcntl, fd, F_SETFL, linux_open_flags(arg), 0, 0, 0);
-	case 67: return raw(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg, 0, 0, 0);
 	case 0x5044: return pdlinux_same_file((int)fd, (int)arg); // F_PD_SAMEFILE, mesa's two-fd check
 	case 7: case 8: case 9: // F_GETLK, F_SETLK, F_SETLKW: Darwin's struct flock orders its fields and lock types otherwise
 	case 90: case 91: case 92: { // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK: the same structure, locks of the open file
@@ -2916,11 +2920,21 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 426: return darwin_getfsstat((char *)a[0], a[1]);
 	case 202: return darwin_sysctl((const int *)a[0], (unsigned)a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
 	case 274: return darwin_sysctlbyname((const char *)a[0], a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
-	case 41: return raw(SYS_dup, a[0], 0, 0, 0, 0, 0);
-	case 90:
+	case 41: {
+		long r = raw(SYS_dup, a[0], 0, 0, 0, 0, 0);
+		if (r >= 0)
+			darwin_kevent_fd_dup((int)a[0], (int)r);
+		return r;
+	}
+	case 90: {
+		long r;
 		if (a[0] != a[1])
 			darwin_kevent_fd_closed((int)a[1]);
-		return raw(SYS_dup2, a[0], a[1], 0, 0, 0, 0);
+		r = raw(SYS_dup2, a[0], a[1], 0, 0, 0, 0);
+		if (r >= 0 && a[0] != a[1])
+			darwin_kevent_fd_dup((int)a[0], (int)r);
+		return r;
+	}
 	case 344: return darwin_getdirentries64((int)a[0], (char *)a[1], a[2], (int64_t *)a[3]);
 	case 345: {
 		const char *host = rooted((const char *)a[0], buf, sizeof(buf));
