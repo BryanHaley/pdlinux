@@ -30,8 +30,6 @@
 #define RIGHT_SEND_ONCE 4
 #define RIGHT_PORT_SET 8
 
-#define MAX_PORT_SETS 4
-
 struct msg {
 	struct msg *next;
 	uint32_t len;
@@ -42,7 +40,9 @@ enum { RECEIVE_DEAD = -1, RECEIVE_IN_TRANSIT = -2 };
 
 struct port {
 	int used, receiver; // task that owns the receive right, or one of the states above
-	int is_set, sets[MAX_PORT_SETS]; // a port set, or the sets a port belongs to, 0 for none
+	int is_set;
+	int *sets;
+	int nsets, sets_cap;
 	int notify_dead; // a port that gets a dead name notification when this one loses its receiver, 0 for none
 	int dead_task; // the task that asked for it: it hears of the name going away first
 	int notify_nosenders, notify_destroyed; // ports for no-senders and port-destroyed notifications, 0 for none
@@ -227,7 +227,7 @@ static int take(struct task *t, uint32_t name, int disp, int *result)
 		if (!e->rights)
 			e->port = 0;
 		ports[port].receiver = RECEIVE_IN_TRANSIT;
-		memset(ports[port].sets, 0, sizeof(ports[port].sets));
+		ports[port].nsets = 0;
 		*result = MACHD_PORT_RECEIVE;
 		return port;
 	}
@@ -319,12 +319,26 @@ static uint32_t deliver(struct task *t, struct port *p, uint32_t local_name, uin
 	return total;
 }
 
+static int set_index(const struct port *p, int set)
+{
+	for (int i = 0; i < p->nsets; i++)
+		if (p->sets[i] == set)
+			return i;
+	return -1;
+}
+
 static int in_set(int port, int set)
 {
-	for (int i = 0; i < MAX_PORT_SETS; i++)
-		if (ports[port].sets[i] == set)
-			return 1;
-	return 0;
+	return set_index(&ports[port], set) >= 0;
+}
+
+static void remove_set(struct port *p, int set)
+{
+	int i = set_index(p, set);
+	if (i < 0)
+		return;
+	p->nsets--;
+	memmove(&p->sets[i], &p->sets[i + 1], (size_t)(p->nsets - i) * sizeof(*p->sets));
 }
 
 // where a receive on this port or set finds its next message, 0 when nothing is queued
@@ -708,7 +722,7 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	if (btrace)
 		fprintf(stderr, "machd: send id %d from pid %d to port %d (receiver pid %d, set %d), queue %d\n", h->id, t->dpid,
 		        dest, ports[dest].receiver >= 0 && ports[dest].receiver < MAX_TASKS ? tasks[ports[dest].receiver].dpid : -1,
-		        ports[dest].sets[0], p->qlen + 1);
+		        p->nsets ? p->sets[0] : 0, p->qlen + 1);
 	if (p->tail)
 		p->tail->next = m;
 	else
@@ -769,7 +783,7 @@ static void destroy_receive(struct task *t, struct entry *e)
 		} __attribute__((packed)) body = { 1, (uint32_t)e->port, 0, 0, MACHD_PORT_RECEIVE, 0 };
 		p->notify_destroyed = 0;
 		p->receiver = RECEIVE_IN_TRANSIT;
-		memset(p->sets, 0, sizeof(p->sets));
+		p->nsets = 0;
 		e->rights &= ~RIGHT_RECEIVE;
 		if (!e->rights)
 			e->port = 0;
@@ -885,11 +899,12 @@ static void collect_ports(void)
 				has_memfd[p] = 0;
 			}
 			free_queue(&ports[p]);
+			if (ports[p].is_set)
+				for (int q = 1; q < MAX_PORTS; q++)
+					if (ports[q].used)
+						remove_set(&ports[q], p);
+			free(ports[p].sets);
 			ports[p].used = 0;
-			for (int q = 1; q < MAX_PORTS; q++)
-				for (int j = 0; j < MAX_PORT_SETS; j++)
-					if (ports[q].used && ports[q].sets[j] == p)
-						ports[q].sets[j] = 0;
 		} else if (ports[p].used)
 			live++;
 	if (btrace)
@@ -1364,22 +1379,26 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
 			return;
 		}
-		int *sets = ports[m->port].sets, sp = set ? set->port : 0;
-		if (a[2] == 0)
-			memset(sets, 0, sizeof(ports[0].sets));
+		struct port *p = &ports[m->port];
+		int sp = set ? set->port : 0;
+		int nsets = a[2] == 0 ? 0 : p->nsets;
 		if (sp && a[2] == 2) {
-			for (int i = 0; i < MAX_PORT_SETS; i++)
-				if (sets[i] == sp)
-					sets[i] = 0;
-		} else if (sp && !in_set(m->port, sp)) {
-			int i = 0;
-			while (i < MAX_PORT_SETS && sets[i])
-				i++;
-			if (i == MAX_PORT_SETS) {
-				send_reply(fd, MACHD_KERN_INVALID_RIGHT, NULL, 0);
-				return;
+			remove_set(p, sp);
+		} else if (sp && (a[2] == 0 || !in_set(m->port, sp))) {
+			if (nsets == p->sets_cap) {
+				int cap = p->sets_cap ? p->sets_cap * 2 : 4;
+				int *sets = realloc(p->sets, (size_t)cap * sizeof(*sets));
+				if (!sets) {
+					send_reply(fd, MACHD_KERN_RESOURCE_SHORTAGE, NULL, 0);
+					return;
+				}
+				p->sets = sets;
+				p->sets_cap = cap;
 			}
-			sets[i] = sp;
+			p->sets[nsets] = sp;
+			p->nsets = nsets + 1;
+		} else if (a[2] == 0) {
+			p->nsets = 0;
 		}
 		if (btrace)
 			fprintf(stderr, "machd: pid %d moved port %d into set %d\n", t->dpid, m->port, sp);
