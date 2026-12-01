@@ -2442,10 +2442,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		return raw(SYS_openat, afd, (long)ap, linux_open_flags(a[2]), a[3], 0, 0);
 	}
 	case 6: case 399: {
-		long r = raw(SYS_close, a[0], 0, 0, 0, 0, 0);
-		if (r == 0)
-			darwin_kevent_fd_closed((int)a[0]);
-		return r;
+		// the kqueue and knote records go first: once the descriptor is closed another thread can be handed the
+		// number by kqueue(), and clearing afterwards would take that new kqueue's record away
+		darwin_kevent_fd_closed((int)a[0]);
+		return raw(SYS_close, a[0], 0, 0, 0, 0, 0);
 	}
 	case 20: return pid_out(raw(SYS_getpid, 0, 0, 0, 0, 0, 0));
 	case 24: return uid_out(getuid());
