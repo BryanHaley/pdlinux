@@ -14,6 +14,8 @@
 # PD_SIZE     the compositor output size, default 1280x800 headless and the window manager's choice for x11
 # PDLINUX_AUDIO_PLAYER  the host command that plays coreaudiod's output, 48 kHz stereo float on its stdin; default
 #             pw-cat (PipeWire), else pacat (PulseAudio). PDLINUX_AUDIO=0 leaves audio out
+# PDLINUX_GUEST_UID  a user other than root for the apps this starts (with PDLINUX_GUEST_GID): each runs under gui-session, in
+#             that user's gui domain
 # PDLINUX_DISPLAY  wayland-rootless: on the WAYLAND_DISPLAY already running, no MenuBar, Dock or Finder, each window
 #             a window of that compositor with its menus in the window, wayland-desktop: the whole shell there too
 #
@@ -53,8 +55,15 @@ guestenv() { # root, then the extra NAME=value pairs
 
 launch() { # root app, a path under root or an absolute one
 	case $2 in /*) app=$2;; *) app=$1/$2;; esac
-	guestenv "$1" WAYLAND_DISPLAY=$(cat $run/display) \
-		"$setsid" "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
+	# a guest user other than root: the app starts in that user's gui domain, as loginwindow does, so the LaunchAgents
+	# it asks for (com.apple.trustd.agent) are loaded
+	if [ "${PDLINUX_GUEST_UID:-0}" != 0 ] && [ -x "$1/usr/libexec/gui-session" ]; then
+		guestenv "$1" WAYLAND_DISPLAY=$(cat $run/display) \
+			"$setsid" "$loader" "$1/usr/libexec/gui-session" -u "$PDLINUX_GUEST_UID" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
+	else
+		guestenv "$1" WAYLAND_DISPLAY=$(cat $run/display) \
+			"$setsid" "$loader" "$app" "${@:3}" >> "$run/$(basename "$2").log" 2>&1 &
+	fi
 	echo $! >> $pids
 }
 
