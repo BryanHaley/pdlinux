@@ -179,7 +179,8 @@ start)
 		  echo '</dict></plist>'; } > $db/overrides.plist
 	done
 	audio_bridge
-	guestenv "$root" WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} PATH=/bin:/usr/bin \
+	# system launchd and its daemons run as guest root
+	guestenv "$root" PDLINUX_GUEST_UID=0 PDLINUX_GUEST_GID=0 WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} PATH=/bin:/usr/bin \
 		"$setsid" "$loader" --pid1 "$root/sbin/launchd" > $run/launchd.log 2>&1 &
 	echo $! >> $pids
 	sleep 9

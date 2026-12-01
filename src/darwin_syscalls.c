@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <poll.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -453,6 +454,8 @@ int rootless(void)
 
 // rootless, the host user is Darwin's root unless PDLINUX_GUEST_UID and PDLINUX_GUEST_GID name an ordinary user,
 // for programs that refuse to run as root
+static long guest_uid = -1, guest_gid = -1;
+
 static long guest_id(const char *name)
 {
 	const char *v = getenv(name);
@@ -466,12 +469,26 @@ int rootless_session(void)
 
 long uid_out(long uid)
 {
-	return rootless() && uid == (long)getuid() ? guest_id("PDLINUX_GUEST_UID") : uid;
+	return rootless() && uid == (long)getuid() ? (guest_uid >= 0 ? guest_uid : guest_id("PDLINUX_GUEST_UID")) : uid;
 }
 
 long gid_out(long gid)
 {
-	return rootless() && gid == (long)getgid() ? guest_id("PDLINUX_GUEST_GID") : gid;
+	return rootless() && gid == (long)getgid() ? (guest_gid >= 0 ? guest_gid : guest_id("PDLINUX_GUEST_GID")) : gid;
+}
+
+static long rootless_setid(long number, uint32_t id)
+{
+	long uid = uid_out(getuid());
+	long current = number == 23 ? uid : gid_out(getgid());
+
+	if (uid != 0 && id != current)
+		return -EPERM;
+	if (number == 23)
+		guest_uid = id;
+	else
+		guest_gid = id;
+	return 0;
 }
 
 // a fork as the kernel would make it: Linux clears syscall user dispatch in the child, so it is switched back on
@@ -1904,15 +1921,30 @@ static long darwin_execve(const char *path, char **argv, char **envp)
 	nargv[at++] = (char *)target;
 	for (int k = 1; k < argc; k++)
 		nargv[at++] = argv[k];
+	// a job's setuid and setgid follow it into the new loader
+	char uid[48], gid[48];
+	snprintf(uid, sizeof(uid), "PDLINUX_GUEST_UID=%ld", guest_uid);
+	snprintf(gid, sizeof(gid), "PDLINUX_GUEST_GID=%ld", guest_gid);
 	// what the loader itself needs stays in the environment, whatever the program passes on
-	static const char *const keep[] = { "PDLINUX_ROOT", "PDLINUX_ROOTLESS", "PDLINUX_HOST_ALLOW", "XDG_RUNTIME_DIR" };
+	static const char *const keep[] = {
+		"PDLINUX_ROOT", "PDLINUX_ROOTLESS", "PDLINUX_HOST_ALLOW", "XDG_RUNTIME_DIR",
+		"PDLINUX_TRACE", "PDLINUX_TRACE_ONLY", "PDLINUX_TRACE_FILE", "PDLINUX_LOG",
+	};
 	int envc = 0;
 	while (envp && envp[envc])
 		envc++;
-	char **nenv = calloc((size_t)envc + 4, sizeof(char *));
+	char **nenv = calloc((size_t)envc + sizeof(keep) / sizeof(keep[0]) + 3, sizeof(char *));
 	int ne = 0;
-	for (int k = 0; k < envc; k++)
+	if (guest_uid >= 0)
+		nenv[ne++] = uid;
+	if (guest_gid >= 0)
+		nenv[ne++] = gid;
+	for (int k = 0; k < envc; k++) {
+		if ((guest_uid >= 0 && !strncmp(envp[k], "PDLINUX_GUEST_UID=", sizeof("PDLINUX_GUEST_UID=") - 1)) ||
+		    (guest_gid >= 0 && !strncmp(envp[k], "PDLINUX_GUEST_GID=", sizeof("PDLINUX_GUEST_GID=") - 1)))
+			continue;
 		nenv[ne++] = envp[k];
+	}
 	for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++) {
 		size_t kl = strlen(keep[k]);
 		int have = 0;
@@ -2433,11 +2465,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			((uint32_t *)a[1])[i] = (uint32_t)gid_out(g[i]);
 		return n;
 	}
-	// setuid, setgid, seteuid, setegid: under rootless, becoming root is what the process already is, and a job that
-	// asks for another user (launchd's UserName) keeps running as it is: there is no privilege to drop
+	// setuid and setgid change the guest identity without changing the host credentials
 	case 23: case 181: case 182: case 183:
 		if (rootless())
-			return 0;
+			return number == 23 || number == 181 ? rootless_setid(number, (uint32_t)a[0]) : 0;
 		return raw(number == 23 ? SYS_setuid : number == 181 ? SYS_setgid : number == 182 ? SYS_setresgid : SYS_setresuid,
 		           number >= 182 ? -1 : a[0], a[0], -1, 0, 0, 0);
 	case 33: return raw(SYS_faccessat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), a[1], 0, 0, 0);
@@ -2976,6 +3007,30 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 
 static uint32_t next_port_name = 0x1003;
 
+// copy trace data without faulting on unreadable guest addresses
+static long trace_read(void *out, const void *guest, size_t size)
+{
+	struct iovec local = { out, size }, remote = { (void *)guest, size };
+
+	return raw(SYS_process_vm_readv, getpid(), (long)&local, 1, (long)&remote, 1, 0);
+}
+
+// check_in2 and look_up2 carry an inline MIG string after the NDR record
+static void trace_lookup(int32_t id, const void *msg, uint32_t size)
+{
+	char name[128];
+	const size_t offset = 32;
+
+	if ((id != 402 && id != 404) || size <= offset)
+		return;
+	size_t len = size - offset;
+	if (len > sizeof(name))
+		len = sizeof(name);
+	long n = trace_read(name, (const char *)msg + offset, len);
+	if (n > 0)
+		pd_log("pdlinux: [%d]   bootstrap id %d name \"%.*s\"\n", (int)gettid(), id, (int)n, name);
+}
+
 static long mach_call(long number, long *a, ucontext_t *uc)
 {
 	switch (number) {
@@ -3207,6 +3262,8 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 				rcv_size = ((uint32_t *)v)[5];
 		}
 		if (opt & 1) {
+			if (trace)
+				trace_lookup((int32_t)((uint64_t)a[4] >> 32), send_buf, send_size);
 			if (foreign_handles(remote, (int32_t)((uint64_t)a[4] >> 32))) {
 				uint32_t r = foreign_message(send_buf, remote, (uint32_t)((uint64_t)a[3] >> 32), (int32_t)((uint64_t)a[4] >> 32));
 				if (rcv_buf != send_buf && (opt & 2))
@@ -3256,6 +3313,7 @@ static int dump_on;
 static __thread ucontext_t *in_call; // the trap the thread is inside, for PDLINUX_DUMP
 
 static long machdep_call(long number, long *a);
+static void trace_path(long number, const long *a);
 
 // one trapped Darwin call: the class and number, the arguments and the result go through the context's registers
 static void trap_dispatch(ucontext_t *uc, long cls, long number, long nr)
@@ -3272,6 +3330,8 @@ static void trap_dispatch(ucontext_t *uc, long cls, long number, long nr)
 	if (trace)
 		pd_log("pdlinux: [%d] %s %ld (%lx, %lx, %lx, %lx, %lx, %lx) from %llx\n", (int)gettid(), cls == DARWIN_CLASS_MACH ? "trap" : "call",
 		        number, a[0], a[1], a[2], a[3], a[4], a[5], (unsigned long long)arch_pc(uc));
+	if (trace && cls == DARWIN_CLASS_UNIX)
+		trace_path(number, a);
 	if (cls == DARWIN_CLASS_UNIX) {
 		// the second result register is 0 unless the call sets it (pipe's write end, fork's child flag)
 		arch_set_ret1(uc, 0);
@@ -3308,6 +3368,23 @@ static void trap_dispatch(ucontext_t *uc, long cls, long number, long nr)
 	}
 	set_result(uc, ret);
 	in_call = NULL;
+}
+
+// the path argument of open, stat, access and readlink calls, for the trace
+static void trace_path(long number, const long *a)
+{
+	int arg;
+
+	switch (number) {
+	case 5: case 33: case 58: case 220: case 338: case 340: case 398: arg = 0; break;
+	case 463: case 464: case 466: case 470: arg = 1; break;
+	default: return;
+	}
+	char path[300];
+	long n = trace_read(path, (const void *)a[arg], sizeof(path));
+
+	if (n > 0)
+		pd_log("pdlinux: [%d]   path \"%.*s\"\n", (int)gettid(), (int)n, path);
 }
 
 // machine-dependent calls: the thread's TSD base
