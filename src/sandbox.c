@@ -354,8 +354,41 @@ static void free_profile(struct profile *p)
 
 struct mach_subject {
 	const char *name;
-	int local;
+	int local, xpc;
+	long guest_pid; // the Darwin pid of the process asking
 };
+
+// the XPC service a Mach name stands for: the name itself for a service of the system, and for one in the asking
+// process's own bundle the name libxpc gives that process's instance of it, <service>.xpc.<pid>. Another process's
+// instance is not the asker's service
+static int xpc_service_of(const struct mach_subject *m, char *out, size_t size)
+{
+	size_t n = strlen(m->name);
+	const char *dot = strstr(m->name, ".xpc.");
+	char *end;
+
+	if (n >= size)
+		return 0;
+	memcpy(out, m->name, n + 1);
+	if (dot && dot > m->name) {
+		long pid = strtol(dot + 5, &end, 10);
+		if (*end || end == dot + 5 || pid != m->guest_pid)
+			return 0;
+		out[dot - m->name] = 0;
+	}
+	return 1;
+}
+
+static int match_xpc(const struct rule *r, const struct mach_subject *m)
+{
+	char service[256];
+
+	if (!m->xpc || !xpc_service_of(m, service, sizeof(service)))
+		return 0;
+	if (r->filter == F_XPC_NAME)
+		return !strcmp(service, r->pattern);
+	return r->re_ok && regexec(&r->re, service, 0, NULL, 0) == 0;
+}
 
 static int match_mach(const struct rule *r, const void *subject)
 {
@@ -365,12 +398,14 @@ static int match_mach(const struct rule *r, const void *subject)
 	case F_ANY: return 1;
 	case F_MACH_GLOBAL: return !m->local && !strcmp(m->name, r->pattern);
 	case F_MACH_LOCAL: return m->local && !strcmp(m->name, r->pattern);
-	default: return 0; // XPC service filters name XPC lookups, not bootstrap names
+	// XPC service filters match only a lookup libxpc made of a service, never a plain bootstrap name
+	case F_XPC_NAME: case F_XPC_REGEX: return match_xpc(r, m);
+	default: return 0;
 	}
 }
 
 // sandbox_check(pid, operation, type, name): 1 when refused. With no operation, whether the process is sandboxed
-long sandbox_query(int pid, const char *operation, int type, const char *name, uint32_t flags, uint64_t *answer)
+long sandbox_query(int pid, long guest_pid, const char *operation, int type, const char *name, uint32_t flags, uint64_t *answer)
 {
 	struct profile other, *pr = &sb;
 	int mine = pid == 0 || pid == getpid();
@@ -383,8 +418,8 @@ long sandbox_query(int pid, const char *operation, int type, const char *name, u
 	}
 	if (!operation) {
 		*answer = !(flags & 0x80000000u) && pr->active;
-	} else if (pr->active && !strcmp(operation, "mach-lookup") && name && (type == 2 || type == 3)) {
-		struct mach_subject m = { name, type == 3 };
+	} else if (pr->active && !strcmp(operation, "mach-lookup") && name && (type == 2 || type == 3 || type == SB_CHECK_XPC)) {
+		struct mach_subject m = { name, type == 3, type == SB_CHECK_XPC, guest_pid };
 		*answer = !decide_in(pr, SB_MACH_LOOKUP, match_mach, &m);
 		if (*answer)
 			pd_log("sandbox: pid %d may not look up %s\n", pid, name);

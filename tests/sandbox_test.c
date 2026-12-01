@@ -59,10 +59,53 @@ static int mach_child(void)
 	return 0;
 }
 
+// a version 3 profile that denies by default and allows an XPC service by name and another by regex, then denies one
+// global name the regex would cover. Rules are { operations, deny | filter << 8, string offset, string length }
+static int xpc_child(void)
+{
+	static const char name[] = "org.puredarwin.sbtest.svc", re[] = "[.]sbtest-service$", gone[] = "denied.sbtest-service";
+	uint32_t blob[6 + 4 * 3 + 20] = { 0x42535044, 3, 1, 3, sizeof(name) + sizeof(re) + sizeof(gone), 0 };
+	char *str = (char *)(blob + 6 + 4 * 3);
+	struct { uint64_t profile, size; } args;
+	char buf[128];
+	long me = getpid();
+
+	blob[6] = 0x800, blob[7] = 15 << 8, blob[8] = 0, blob[9] = sizeof(name) - 1;
+	blob[10] = 0x800, blob[11] = 16 << 8, blob[12] = sizeof(name), blob[13] = sizeof(re) - 1;
+	blob[14] = 0x800, blob[15] = 1 | 9 << 8, blob[16] = sizeof(name) + sizeof(re), blob[17] = sizeof(gone) - 1;
+	memcpy(str, name, sizeof(name));
+	memcpy(str + sizeof(name), re, sizeof(re));
+	memcpy(str + sizeof(name) + sizeof(re), gone, sizeof(gone));
+	args.profile = (uintptr_t)blob;
+	args.size = 24 + 16 * 3 + sizeof(name) + sizeof(re) + sizeof(gone);
+	if (__mac_syscall("Sandbox", 0, &args) != 0)
+		return 2;
+	if (check("mach-lookup", 12, name) != 0 || check("mach-lookup", 12, "x.sbtest-service") != 0)
+		return 3;
+	// a plain lookup of the same names is not an XPC service lookup
+	if (check("mach-lookup", 2, name) != 1 || check("mach-lookup", 2, "x.sbtest-service") != 1)
+		return 4;
+	// the process's own instance of a bundle service is its service, another process's is not
+	snprintf(buf, sizeof(buf), "%s.xpc.%ld", name, me);
+	if (check("mach-lookup", 12, buf) != 0)
+		return 5;
+	snprintf(buf, sizeof(buf), "%s.xpc.%ld", name, me + 1);
+	if (check("mach-lookup", 12, buf) != 1)
+		return 6;
+	if (check("mach-lookup", 12, "org.puredarwin.sbtest.other") != 1 || check("mach-lookup", 12, "x.sbtest-service.more") != 1)
+		return 7;
+	// a name the profile denies as a global name stays denied
+	if (check("mach-lookup", 12, gone) != 1)
+		return 8;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "mach"))
 		return mach_child();
+	if (argc > 1 && !strcmp(argv[1], "xpc"))
+		return xpc_child();
 	// a child with a version 3 profile answers its own mach-lookup checks
 	pid_t mpid;
 	int mstatus = -1;
@@ -70,6 +113,12 @@ int main(int argc, char **argv)
 	if (posix_spawn(&mpid, argv[0], NULL, NULL, margv, environ) == 0)
 		waitpid(mpid, &mstatus, 0);
 	CHECK(WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0, "a version 3 profile refuses the mach-lookup it denies");
+	char *xargv[] = { argv[0], "xpc", NULL };
+	mstatus = -1;
+	if (posix_spawn(&mpid, argv[0], NULL, NULL, xargv, environ) == 0)
+		waitpid(mpid, &mstatus, 0);
+	printf("xpc child status %d\n", WIFEXITED(mstatus) ? WEXITSTATUS(mstatus) : -1);
+	CHECK(WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0, "xpc-service-name rules match only lookups of XPC services");
 
 	const char *profile =
 	    "(version 1) (allow default) (deny file-write*)"

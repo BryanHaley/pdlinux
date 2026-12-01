@@ -2910,7 +2910,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 				return -EINVAL;
 			int pid = (int)w[1];
 			long host = pid == 0 ? 0 : pid_in(pid);
-			return sandbox_query(host == getpid() ? 0 : (int)host, (const char *)(uintptr_t)w[2], (int)w[3],
+			return sandbox_query(host == getpid() ? 0 : (int)host, pid ? pid : pid_out(getpid()), (const char *)(uintptr_t)w[2], (int)w[3],
 			                     (const char *)(uintptr_t)w[4], (uint32_t)w[5], (uint64_t *)(uintptr_t)w[0]);
 		}
 		// the container path of a process: none here
