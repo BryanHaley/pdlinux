@@ -6,8 +6,11 @@
 #include <poll.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -22,6 +25,35 @@ static int next_fd(void)
 
 	close(fd);
 	return fd;
+}
+
+static void test_script_pid(void)
+{
+	static const char script[] = "#!/bin/sh\nexit 23\n";
+	char path[] = "/tmp/pdlinux-exec.XXXXXX";
+	int fd = mkstemp(path);
+
+	CHECK(fd >= 0, "created a shell script");
+	if (fd < 0)
+		return;
+	int ready = write(fd, script, sizeof(script) - 1) == sizeof(script) - 1 && fchmod(fd, 0700) == 0;
+	close(fd);
+	CHECK(ready, "made the shell script executable");
+	if (ready) {
+		pid_t child = fork();
+		if (child == 0) {
+			execl(path, path, (char *)NULL);
+			_exit(127);
+		}
+		CHECK(child > 0, "forked a child to exec the script");
+		if (child > 0) {
+			int status = 0;
+			pid_t reaped = waitpid(-1, &status, 0);
+			CHECK(reaped == child, "shebang exec preserves the child's PID");
+			CHECK(reaped > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 23, "the script reached its interpreter");
+		}
+	}
+	unlink(path);
 }
 
 int main(int argc, char **argv)
@@ -61,6 +93,7 @@ int main(int argc, char **argv)
 	CHECK(bad == 0, "bad executable mappings fail");
 	CHECK(next_fd() == before, "and leave no descriptor open");
 	close(fd);
+	test_script_pid();
 	printf("syscalledge: %d failures\n", failures);
 	return failures != 0;
 }

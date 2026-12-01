@@ -272,7 +272,7 @@ static uint64_t *build_stack(int argc, char **argv, char **envp, const char *exe
 typedef int (*main_fn)(int, char **, char **, char **);
 
 // a script runs its interpreter, through this loader again; a Linux program runs as it is
-static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **envp)
+static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **envp, const char *task)
 {
 	char head[256] = { 0 };
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -316,7 +316,7 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 		pdlinux_root_lookup(interp, rooted_interp, sizeof(rooted_interp));
 	else
 		snprintf(rooted_interp, sizeof(rooted_interp), "%s", interp);
-	char **nargv = calloc((size_t)argc + 8, sizeof(char *));
+	char **nargv = calloc((size_t)argc + 10, sizeof(char *));
 	int i = 0;
 	nargv[i++] = self;
 	char sbfd[16];
@@ -325,6 +325,11 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 		snprintf(sbfd, sizeof(sbfd), "%d", sfd);
 		nargv[i++] = "--sandbox-fd";
 		nargv[i++] = sbfd;
+	}
+	// the interpreter takes over the same process and keeps its guest PID
+	if (task) {
+		nargv[i++] = "--task";
+		nargv[i++] = (char *)task;
 	}
 	nargv[i++] = "--argv0";
 	nargv[i++] = interp;
@@ -346,7 +351,7 @@ int main(int argc, char **argv, char **envp)
 		fprintf(stderr, "usage: pdlinux program [arguments]\n");
 		return 2;
 	}
-	// an exec from a Darwin program comes back here as: pdlinux --argv0 NAME PATH ARGS...
+	// an exec from a Darwin program comes back here as: pdlinux --task ID --argv0 NAME PATH ARGS...
 	// --console ARGS: run the rest on a pseudo-terminal that becomes the Darwin side's /dev/console
 	if (argc >= 3 && !strcmp(argv[1], "--console")) {
 		char self[1024];
@@ -382,8 +387,10 @@ int main(int argc, char **argv, char **envp)
 		argv += 1;
 		argc -= 1;
 	}
+	const char *task = NULL;
 	if (argc >= 4 && !strcmp(argv[1], "--task")) {
-		machc_set_exec_task((uint32_t)strtoul(argv[2], NULL, 10));
+		task = argv[2];
+		machc_set_exec_task((uint32_t)strtoul(task, NULL, 10));
 		argv += 2;
 		argc -= 2;
 	}
@@ -402,7 +409,7 @@ int main(int argc, char **argv, char **envp)
 		path = pdlinux_root_lookup(path + rl, in_root, sizeof(in_root));
 		argv[1] = (char *)path;
 	}
-	exec_shebang_or_elf(path, argc - 1, argv + 1, envp);
+	exec_shebang_or_elf(path, argc - 1, argv + 1, envp, task);
 #ifdef PD_ARM64
 	arch_init_process();
 #endif
