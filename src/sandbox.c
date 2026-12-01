@@ -136,20 +136,28 @@ static long parse(struct profile *out, const void *data, size_t size)
 	return 0;
 }
 
+// /var, /etc and /tmp are links into /private on Darwin and a profile names either spelling, so the prefix is not compared
+static const char *no_private(const char *p)
+{
+	return p && !strncmp(p, "/private/", 9) ? p + 8 : p;
+}
+
 static int path_matches(const struct rule *r, const char *path)
 {
 	size_t n;
+	const char *pat = no_private(r->pattern);
 
 	switch (r->filter) {
 	case F_ANY: return 1;
-	case F_LITERAL: return path && !strcmp(path, r->pattern);
+	case F_LITERAL: return path && !strcmp(no_private(path), pat);
 	case F_SUBPATH:
 		if (!path)
 			return 0;
-		n = strlen(r->pattern);
-		while (n > 1 && r->pattern[n - 1] == '/')
+		path = no_private(path);
+		n = strlen(pat);
+		while (n > 1 && pat[n - 1] == '/')
 			n--;
-		return !strncmp(path, r->pattern, n) && (path[n] == 0 || path[n] == '/' || (n == 1 && r->pattern[0] == '/'));
+		return !strncmp(path, pat, n) && (path[n] == 0 || path[n] == '/' || (n == 1 && pat[0] == '/'));
 	case F_REGEX: return path && r->re_ok && regexec(&r->re, path, 0, NULL, 0) == 0;
 	default: return 0;
 	}
@@ -211,7 +219,7 @@ static int match_net(const struct rule *r, const void *subject)
 	case F_TCP_LOCALHOST: return s->ip && s->protocol == 6 && s->loopback;
 	case F_UDP: return s->ip && s->protocol == 17;
 	case F_UDP_LOCALHOST: return s->ip && s->protocol == 17 && s->loopback;
-	case F_UNIX_LITERAL: return s->unix_path && !strcmp(s->unix_path, r->pattern);
+	case F_UNIX_LITERAL: return s->unix_path && !strcmp(no_private(s->unix_path), no_private(r->pattern));
 	// a path filter on a network operation names an AF_UNIX socket
 	case F_LITERAL: case F_SUBPATH: case F_REGEX: return s->unix_path && path_matches(r, s->unix_path);
 	default: return 0;
