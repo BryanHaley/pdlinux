@@ -1269,8 +1269,8 @@ static void handle(int fd, struct machd_request *rq, uint8_t *payload)
 			pp->dead_task = ti;
 		if (btrace)
 			fprintf(stderr, "machd: pid %d asks for notification %d of port %d on port %d\n", t->dpid, (int)a[1], e->port, np);
-		if (a[1] == 72 && np && pp->receiver < 0)
-			send_dead_name(e->port); // a port already dead answers at once
+		if (a[1] == 72 && np && pp->receiver == RECEIVE_DEAD)
+			send_dead_name(e->port); // a port already dead answers at once, one in a message is not dead
 		else if (a[1] == 70 && np && pp->nsend <= 0 && (int)a[2] <= pp->mscount)
 			send_dropped(e->port);
 		if (previous)
