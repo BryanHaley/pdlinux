@@ -774,7 +774,7 @@ static const char *guest_path(const char *host, char *out, size_t size)
 			if (!*rest)
 				snprintf(out, size, "/");
 			else if (path_under(rest, "/var") || path_under(rest, "/Volumes") || path_under(rest, "/Library/Preferences") ||
-			         path_under(rest, "/dev"))
+			         path_under(rest, "/Users") || path_under(rest, "/dev"))
 				snprintf(out, size, "%s", rest);
 			else
 				snprintf(out, size, "/private%s", rest);
@@ -1062,9 +1062,9 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 		}
 		return orig;
 	}
-	// /var, /private and /Library/Preferences go to the state directory, filled on first use from the root
+	// /var, /private, /Users and /Library/Preferences go to the state directory, filled on first use from the root
 	if (!strncmp(path, "/var/", 5) || !strcmp(path, "/var") || !strncmp(path, "/tmp/", 5) || !strcmp(path, "/tmp") ||
-	    !strncmp(path, "/private/", 9) ||
+	    !strncmp(path, "/private/", 9) || !strncmp(path, "/Users/", 7) || !strcmp(path, "/Users") ||
 	    !strncmp(path, "/Library/Preferences", 20)) {
 		const char *p = !strncmp(path, "/private/", 9) ? path + 8 : path;
 		snprintf(buf, size, "%s%s", state(), p);
