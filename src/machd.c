@@ -634,7 +634,7 @@ static int32_t do_send(struct task *t, struct machd_wire *w, uint32_t len)
 	int dresult = 0, rresult = 0;
 
 	// the sizes and descriptors come from the guest: they have to fit the request before anything reads them
-	if (len < sizeof(*w) || w->msg_size < sizeof(struct header) || w->msg_size > MACHD_MAX_MSG || w->ool_size > MACHD_MAX_MSG ||
+	if (len < sizeof(*w) || w->msg_size < sizeof(struct header) || w->msg_size > MACHD_MAX_MSG || w->ool_size > MACHD_MAX_OOL ||
 	    len - sizeof(*w) != (uint64_t)w->msg_size + w->ool_size)
 		return MACHD_SEND_NO_BUFFER;
 	if (!machd_msg_fits(w->msg, w->msg_size, w->ool_size))

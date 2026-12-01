@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #define MACHD_MAX_MSG (256 * 1024)
+// out-of-line memory in one message, a large Mojo payload travels this way
+#define MACHD_MAX_OOL (32 * 1024 * 1024)
 
 enum {
 	MACHD_HELLO = 1, MACHD_ATTACH, MACHD_ALLOC, MACHD_INSERT_SEND, MACHD_MOD_REFS, MACHD_DEALLOC, MACHD_DESTRUCT,
@@ -63,8 +65,8 @@ struct machd_wire {
 	uint8_t msg[];
 };
 
-// the most one message can take on the wire: the header, a body and an out-of-line part of the largest size each, a trailer
-#define MACHD_MAX_WIRE (sizeof(struct machd_wire) + MACHD_MAX_MSG * 2 + 128)
+// the most one message can take on the wire: the header, a body, an out-of-line part, a trailer
+#define MACHD_MAX_WIRE (sizeof(struct machd_wire) + MACHD_MAX_MSG + MACHD_MAX_OOL + 128)
 
 // a complex message whose descriptor count and out-of-line offsets and sizes fit its body and its out-of-line part:
 // a port descriptor takes 12 bytes, an out-of-line one 16 after the 24-byte header and the count

@@ -337,7 +337,7 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 		return MACHD_SEND_INVALID_DEST;
 	if (size < sizeof(struct header) || size > MACHD_MAX_MSG)
 		return MACHD_SEND_NO_BUFFER;
-	if (!buf && !(buf = malloc(sizeof(struct machd_wire) + MACHD_MAX_MSG * 2)))
+	if (!buf && !(buf = malloc(sizeof(struct machd_wire) + MACHD_MAX_MSG + MACHD_MAX_OOL)))
 		return MACHD_SEND_NO_BUFFER;
 	struct machd_wire *w = (struct machd_wire *)buf;
 	memset(w, 0, sizeof(*w));
@@ -370,7 +370,7 @@ int machc_send(const struct machc_header *hdr, const void *msg, uint32_t size)
 			uint64_t addr = *(uint64_t *)d;
 			// an out-of-line port array counts names, 4 bytes each
 			uint64_t len = (uint64_t)*(uint32_t *)(d + 12) * (type == 2 ? 4 : 1);
-			if (ool + len > MACHD_MAX_MSG)
+			if (ool + len > MACHD_MAX_OOL)
 				return MACHD_SEND_NO_BUFFER;
 			if (type == 2)
 				for (uint32_t k = 0; k < len / 4; k++)
