@@ -3147,6 +3147,12 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		clock_gettime(CLOCK_BOOTTIME, &ts);
 		return (long)((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
 	}
+	case 90: { // mach_wait_until(deadline): the mach clock is CLOCK_MONOTONIC_RAW nanoseconds
+		struct timespec t = { (time_t)((uint64_t)a[0] / 1000000000ull), (long)((uint64_t)a[0] % 1000000000ull) };
+		while (clock_nanosleep(CLOCK_MONOTONIC_RAW, TIMER_ABSTIME, &t, NULL) == EINTR)
+			;
+		return KERN_SUCCESS;
+	}
 	case 89: { // mach_timebase_info: nanoseconds already
 		uint32_t *info = (uint32_t *)a[0];
 		info[0] = 1, info[1] = 1;
