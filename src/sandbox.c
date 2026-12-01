@@ -192,9 +192,25 @@ static int match_path(const struct rule *r, const void *subject)
 	       path_matches(r, subject);
 }
 
+// the graphics stack stands where macOS has IOKit: a profile grants a GPU process the driver through iokit-open, which
+// has no path, so the render node and the Vulkan driver lists the loader reads are open to every profile
+static int gpu_path(const char *p)
+{
+	static const char *const dirs[] = { "/dev/dri", "/usr/share/vulkan", "/etc/vulkan", "/usr/share/glvnd", "/usr/share/drirc.d" };
+
+	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		size_t n = strlen(dirs[i]);
+		if (!strncmp(p, dirs[i], n) && (p[n] == 0 || p[n] == '/'))
+			return 1;
+	}
+	return 0;
+}
+
 long sandbox_check_path(uint32_t ops, const char *guest)
 {
 	if (!sb.active || !ops)
+		return 0;
+	if (guest && gpu_path(guest))
 		return 0;
 	if (decide(ops, match_path, guest))
 		return 0;
