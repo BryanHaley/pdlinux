@@ -3147,11 +3147,23 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 		clock_gettime(CLOCK_BOOTTIME, &ts);
 		return (long)((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
 	}
-	case 90: { // mach_wait_until(deadline): the mach clock is CLOCK_MONOTONIC_RAW nanoseconds
-		struct timespec t = { (time_t)((uint64_t)a[0] / 1000000000ull), (long)((uint64_t)a[0] % 1000000000ull) };
-		while (clock_nanosleep(CLOCK_MONOTONIC_RAW, TIMER_ABSTIME, &t, NULL) == EINTR)
-			;
-		return KERN_SUCCESS;
+	case 90: { // mach_wait_until(deadline) uses the same clock as mach_absolute_time
+		uint64_t deadline = (uint64_t)a[0];
+
+		// Linux can read CLOCK_MONOTONIC_RAW but cannot sleep on it
+		for (;;) {
+			struct timespec now;
+			if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0)
+				return KERN_FAILURE;
+			uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+			if (ns >= deadline)
+				return KERN_SUCCESS;
+			uint64_t remaining = deadline - ns;
+			struct timespec wait = { remaining / 1000000000ull, remaining % 1000000000ull };
+			int error = clock_nanosleep(CLOCK_MONOTONIC, 0, &wait, NULL);
+			if (error != 0 && error != EINTR)
+				return KERN_FAILURE;
+		}
 	}
 	case 89: { // mach_timebase_info: nanoseconds already
 		uint32_t *info = (uint32_t *)a[0];
