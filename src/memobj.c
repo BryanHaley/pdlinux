@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "darwin_syscalls.h"
 #include "machc.h"
 #include "machd.h"
 #include "memobj.h"
@@ -214,10 +215,14 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 		mflags = MAP_PRIVATE | MAP_ANONYMOUS;
 		fd = -1;
 	} else {
-		if (machc_port_id(name, &id) != 0)
+		if (machc_port_id(name, &id) != 0) {
+			pd_log("pdlinux: map of entry %x: the broker knows no such name\n", name);
 			return KERN_INVALID_ARGUMENT;
-		if (entry_path(path, sizeof(path), id) != 0)
+		}
+		if (entry_path(path, sizeof(path), id) != 0) {
+			pd_log("pdlinux: map of entry %x: no broker\n", name);
 			return KERN_INVALID_ARGUMENT;
+		}
 		if ((prot | max_prot) & 2) {
 			char mark[104];
 
@@ -226,16 +231,21 @@ int memobj_map(uint32_t name, uint64_t *address, uint64_t size, int flags, uint6
 				return KERN_INVALID_RIGHT;
 		}
 		// a GPU entry has no file, its pages are the dma-buf the broker keeps
-		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0)
+		if ((fd = open(path, O_RDWR | O_CLOEXEC)) < 0 && (fd = memobj_dmabuf(name)) < 0) {
+			pd_log("pdlinux: map of entry %x (port %u): no memory behind it, open said %s\n", name, id, strerror(errno));
 			return KERN_INVALID_ARGUMENT;
+		}
 	}
 	if (!(flags & VM_FLAGS_ANYWHERE))
 		mflags |= MAP_FIXED_NOREPLACE;
 	long q = pd_mmap(flags & VM_FLAGS_ANYWHERE ? NULL : (void *)*address, (size_t)size, prot & 7, mflags, fd, (off_t)offset, 0);
 	if (fd >= 0)
 		close(fd);
-	if (q < 0 && q > -4096)
+	if (q < 0 && q > -4096) {
+		pd_log("pdlinux: map of entry %x: mmap of %llu bytes at offset %llu said %s\n", name, (unsigned long long)size,
+		       (unsigned long long)offset, strerror((int)-q));
 		return q == -ENOMEM ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT;
+	}
 	p = (void *)q;
 	*address = (uint64_t)p;
 	return 0;
