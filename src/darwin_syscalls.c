@@ -2886,6 +2886,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return -ENOENT;
 		return -ENOSYS;
 	}
+	// clonefile, clonefileat and fclonefileat: a volume without copy-on-write clones says ENOTSUP, as HFS+ and msdos do,
+	// and callers copy the bytes instead
+	case 462: case 477: case 517:
+		return -EOPNOTSUPP;
 	case 482: { // thread_selfusage: the calling thread's cpu time in nanoseconds
 		struct timespec ts;
 		if (raw(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, (long)&ts, 0, 0, 0, 0) < 0)
