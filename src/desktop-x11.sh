@@ -77,13 +77,15 @@ stop() {
 	restore_schemes
 	[ -f $pids ] || return 0
 	while read -r p; do kill -9 -- "-$p" "$p" 2>/dev/null; done < $pids
-	# what launchd started has its own sessions: those that carry this run directory in their environment
-	for e in /proc/[0-9]*/environ; do
-		[ -r "$e" ] || continue
-		if tr '\0' '\n' < "$e" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$run"; then
-			p=${e#/proc/}; kill -9 "${p%/environ}" 2>/dev/null
-		fi
-	done 2>/dev/null
+	# what launchd started has its own sessions: those that carry this run directory or this run's pid 1 in their environment,
+	# found in one pass over /proc, a process each would take seconds on a busy host
+	pats=(-e "XDG_RUNTIME_DIR=$run")
+	while read -r p; do pats+=(-e "PDLINUX_PID1=$p"); done < $pids
+	for e in $(grep -laxzF "${pats[@]}" /proc/[0-9]*/environ 2>/dev/null); do
+		p=${e#/proc/}; p=${p%/environ}
+		# not this script or what called it, which can carry the same directory
+		[ "$p" = $$ ] || [ "$p" = $PPID ] || kill -9 "$p" 2>/dev/null
+	done
 	# the Mach broker is a daemon of its own with an empty environment: this run's is named by its pid file and socket
 	if [ -r $run/pdlinux-machd.sock.pid ]; then
 		p=$(cat $run/pdlinux-machd.sock.pid)
@@ -146,6 +148,8 @@ open-url)
 	wait
 	;;
 stop)
+	# a Ctrl-C at the terminal reaches this too, and must not leave the run half stopped
+	trap '' INT
 	stop
 	;;
 *)

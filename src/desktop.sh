@@ -128,15 +128,15 @@ stop() {
 			fi;;
 		esac
 	fi
-	# what launchd started has its own sessions: those that carry this run directory in their environment
-	for e in /proc/[0-9]*/environ; do
-		[ -r "$e" ] || continue
-		if tr '\0' '\n' < "$e" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$run"; then
-			p=${e#/proc/}; p=${p%/environ}
-			# not this script or what called it, which can carry the same directory
-			[ "$p" = $$ ] || [ "$p" = $PPID ] || kill -9 "$p" 2>/dev/null
-		fi
-	done 2>/dev/null
+	# what launchd started has its own sessions: those that carry this run directory or this run's pid 1 in their environment,
+	# found in one pass over /proc, a process each would take seconds on a busy host
+	pats=(-e "XDG_RUNTIME_DIR=$run")
+	while read -r p; do pats+=(-e "PDLINUX_PID1=$p"); done < $pids
+	for e in $(grep -laxzF "${pats[@]}" /proc/[0-9]*/environ 2>/dev/null); do
+		p=${e#/proc/}; p=${p%/environ}
+		# not this script or what called it, which can carry the same directory
+		[ "$p" = $$ ] || [ "$p" = $PPID ] || kill -9 "$p" 2>/dev/null
+	done
 	rm -f $pids $run/pdlinux-machd.sock $run/pdlinux-machd.sock.pid $run/display
 	# only the memory of this run's broker: another desktop's surfaces live in the same directory
 	[ -z "${mpid:-}" ] || rm -f /dev/shm/pdlinux.$(id -u).$mpid.me*
@@ -213,6 +213,8 @@ open-url)
 	wait
 	;;
 stop)
+	# a Ctrl-C at the terminal reaches this too, and must not leave the run half stopped
+	trap '' INT
 	stop
 	;;
 *)

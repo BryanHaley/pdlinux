@@ -238,6 +238,48 @@ in
     '';
   };
 
+  # desktop.sh stop ends everything of a run, quickly: stand-ins for launchd, a daemon it started whose environment has neither the
+  # run directory nor anything but its pid 1, and a program of the run, beside two bystanders; no guest tree, nothing of the host's
+  stop = pkgs.writeShellApplication {
+    name = "pdlinux-stop-test";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux pkgs.gnugrep ];
+    text = ''
+      ulimit -c 0
+      failed=0
+      for script in desktop desktop-x11; do
+        run=$(mktemp -d)
+        export PD_RUN=$run PDLINUX=/nonexistent DISPLAY=:99
+        sh -c 'export PDLINUX_PID1=$$; exec setsid sleep 300' &
+        pid1=$!
+        env -i PDLINUX_PID1=$pid1 setsid sleep 301 &
+        daemon=$!
+        env -i XDG_RUNTIME_DIR="$run" setsid sleep 302 &
+        member=$!
+        env -i XDG_RUNTIME_DIR=/nonexistent setsid sleep 303 &
+        other=$!
+        env -i PDLINUX_PID1=1 setsid sleep 304 &
+        other2=$!
+        echo "$pid1" > "$run/pids"
+        sleep 1
+        start=$(date +%s%N)
+        bash ${pdlinux}/share/pdlinux/$script.sh stop
+        took=$(( ($(date +%s%N) - start) / 1000000 ))
+        for p in $pid1 $daemon $member; do
+          wait "$p" 2> /dev/null && rc=0 || rc=$?
+          [ "$rc" = 137 ] || { echo "$script: $p survived stop"; failed=1; }
+        done
+        for p in $other $other2; do
+          if kill -0 "$p" 2> /dev/null; then kill "$p"; else echo "$script: stop killed bystander $p"; failed=1; fi
+        done
+        [ ! -e "$run/pids" ] || { echo "$script: pids left"; failed=1; }
+        [ "$took" -lt 3000 ] || { echo "$script: stop too slow"; failed=1; }
+        echo "$script: stop took $took ms"
+        rmdir "$run" 2> /dev/null || true
+      done
+      exit $failed
+    '';
+  };
+
   # the Mach tests, each a Mach-O program run under pdlinux: nix run .#runners.tests
   tests = pkgs.writeShellApplication {
     name = "pdlinux-tests";
