@@ -1986,6 +1986,7 @@ static long darwin_fcntl(long fd, long cmd, long arg)
 		return r;
 	}
 	case 101: return 0; // F_SPECULATIVE_READ: a read-ahead hint
+	case 51: case 85: return raw(SYS_fsync, fd, 0, 0, 0, 0, 0); // F_FULLFSYNC and F_BARRIERFSYNC: the host's fsync is as far as it goes
 	case 1: case 2: case 3: return raw(SYS_fcntl, fd, cmd, arg, 0, 0, 0);
 	case 4: return raw(SYS_fcntl, fd, F_SETFL, linux_open_flags(arg), 0, 0, 0);
 	case 0x5044: return pdlinux_same_file((int)fd, (int)arg); // F_PD_SAMEFILE, mesa's two-fd check
