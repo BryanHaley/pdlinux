@@ -196,14 +196,16 @@ static int match_path(const struct rule *r, const void *subject)
 // has no path, so the render node and the Vulkan driver lists the loader reads are open to every profile
 static int gpu_path(const char *p)
 {
-	static const char *const dirs[] = { "/dev/dri", "/usr/share/vulkan", "/etc/vulkan", "/usr/share/glvnd", "/usr/share/drirc.d" };
+	static const char *const dirs[] = { "/dev/dri", "/usr/share/vulkan", "/etc/vulkan", "/usr/share/glvnd", "/usr/share/drirc.d",
+	                                      "/share/libdrm", "/usr/share/libdrm" };
 
 	for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		size_t n = strlen(dirs[i]);
 		if (!strncmp(p, dirs[i], n) && (p[n] == 0 || p[n] == '/'))
 			return 1;
 	}
-	return 0;
+	// the driver keeps compiled shaders in the home directory's cache
+	return strstr(p, "/.cache/mesa_shader_cache") || strstr(p, "/.cache/radv_builtin_shaders");
 }
 
 long sandbox_check_path(uint32_t ops, const char *guest)
