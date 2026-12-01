@@ -10,6 +10,7 @@
 
 #include "darwin_syscalls.h"
 #include "commpage.h"
+#include "iokit_registry.h"
 #include "mach_kernel.h"
 #include "machc.h"
 #include "memobj.h"
@@ -261,9 +262,12 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 
 	if (trace)
 		pd_log("pdlinux:   message %d to port %x\n", copy.id, remote);
-	// the IOKit main port is there to be asked and has no devices to show
-	if (remote == IO_MASTER_PORT_NAME)
+	// the IOKit main port and the registry entries it hands out: the host GPU and what is asked of it, the rest unsupported
+	if (remote == IO_MASTER_PORT_NAME || iokit_is_name(remote)) {
+		if (iokit_message(buf, remote, copy.local, copy.id, copy.size, trace))
+			return MACH_MSG_SUCCESS;
 		return reply_simple(buf, &copy, KERN_IO_UNSUPPORTED);
+	}
 	switch (copy.id) {
 	case HOST_INFO_ID:
 		if (trace) {

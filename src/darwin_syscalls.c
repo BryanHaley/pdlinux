@@ -46,6 +46,7 @@
 #include "signals.h"
 #include "sockets.h"
 #include "sysinfo.h"
+#include "iokit_registry.h"
 #include "kevent.h"
 #include "machc.h"
 #include "threads.h"
@@ -3270,7 +3271,7 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 					memcpy(rcv_buf, send_buf, ((uint32_t *)send_buf)[1]);
 				return r;
 			}
-			if (remote == 0x103 || remote == 0x203 || remote == 0x303 || remote == 0x403 || remote == 0x503) {
+			if (remote == 0x103 || remote == 0x203 || remote == 0x303 || remote == 0x403 || remote == 0x503 || iokit_is_name(remote)) {
 				uint32_t r = mach_kernel_message(send_buf, a[2], a[3], a[4], trace);
 				if (rcv_buf != send_buf && (opt & 2))
 					memcpy(rcv_buf, send_buf, ((uint32_t *)send_buf)[1]);
