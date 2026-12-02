@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netpacket/packet.h>
@@ -1047,12 +1048,122 @@ static long kern_procargs2(int dpid, void *oldp, size_t *oldlenp)
 	return r;
 }
 
+// a socket's inode in /proc/PID/net/{tcp,tcp6,udp,udp6}: addresses and ports as the kernel prints them
+struct inet_sock {
+	int v6, tcp, state;
+	uint8_t laddr[16], faddr[16];
+	unsigned lport, fport;
+};
+
+static void hex_addr(const char *h, uint8_t *out, int v6)
+{
+	// the kernel prints each 32-bit word in host order
+	for (int w = 0; w < (v6 ? 4 : 1); w++) {
+		char word[9];
+		memcpy(word, h + 8 * w, 8);
+		word[8] = 0;
+		uint32_t x = (uint32_t)strtoul(word, NULL, 16);
+		memcpy(out + 4 * w, &x, 4);
+	}
+}
+
+static int find_inet_sock(long pid, unsigned long ino, struct inet_sock *s)
+{
+	static const char *tables[] = {"tcp", "tcp6", "udp", "udp6"};
+
+	for (int t = 0; t < 4; t++) {
+		char path[64], line[512], la[40], fa[40];
+		unsigned lp, fp, st;
+		unsigned long in;
+		snprintf(path, sizeof(path), "/proc/%ld/net/%s", pid, tables[t]);
+		FILE *f = fopen(path, "r");
+		if (!f)
+			continue;
+		while (fgets(line, sizeof(line), f))
+			if (sscanf(line, " %*d: %39[0-9A-F]:%x %39[0-9A-F]:%x %x %*s %*s %*s %*s %*s %lu", la, &lp, fa, &fp, &st,
+			           &in) == 6 &&
+			    in == ino) {
+				memset(s, 0, sizeof(*s));
+				s->v6 = t & 1;
+				s->tcp = t < 2;
+				s->state = (int)st;
+				s->lport = lp;
+				s->fport = fp;
+				hex_addr(la, s->laddr, s->v6);
+				hex_addr(fa, s->faddr, s->v6);
+				fclose(f);
+				return 0;
+			}
+		fclose(f);
+	}
+	return -1;
+}
+
+// PROX_FDTYPE_* for what /proc/PID/fd/N points at
+static uint32_t fd_kind(long pid, int fd, unsigned long *ino)
+{
+	char path[64], link[256];
+	snprintf(path, sizeof(path), "/proc/%ld/fd/%d", pid, fd);
+	ssize_t n = readlink(path, link, sizeof(link) - 1);
+	if (n < 0)
+		return ~0u;
+	link[n] = 0;
+	if (sscanf(link, "socket:[%lu]", ino) == 1)
+		return 2;
+	if (!strncmp(link, "pipe:", 5))
+		return 6;
+	if (!strncmp(link, "anon_inode:", 11))
+		return 5;
+	return 1;
+}
+
+// PROC_PIDFDSOCKETINFO: struct socket_fdinfo, filled for TCP and UDP over IPv4 and IPv6. Steam finds which process
+// owns a loopback connection this way.
+static long fd_socketinfo(long lp, int fd, void *buf, size_t size)
+{
+	static const int tcp_states[] = {0, 4, 2, 3, 6, 9, 10, 0, 5, 8, 1, 7}; // Linux TCP_* to TSI_S_*
+	unsigned long ino;
+	struct inet_sock s;
+	uint8_t *b = buf;
+
+	if (size < 792)
+		return -ENOMEM;
+	if (fd_kind(lp, fd, &ino) != 2)
+		return -EBADF;
+	memset(b, 0, 792);
+	uint8_t *si = b + 24;                    // proc_fileinfo, then socket_info
+	*(int32_t *)(b + 16) = 2;                // fi_type PROX_FDTYPE_SOCKET
+	*(uint64_t *)(si + 8) = ino;             // soi_stat.vst_ino
+	*(uint64_t *)(si + 136) = ino;           // soi_so
+	if (find_inet_sock(lp, ino, &s) != 0) {
+		*(int32_t *)(si + 160) = 1;      // AF_UNIX, no further detail
+		return 792;
+	}
+	*(int32_t *)(si + 152) = s.tcp ? 1 : 2;  // SOCK_STREAM, SOCK_DGRAM
+	*(int32_t *)(si + 156) = s.tcp ? 6 : 17; // IPPROTO_TCP, IPPROTO_UDP
+	*(int32_t *)(si + 160) = s.v6 ? 30 : 2;  // AF_INET6, AF_INET
+	*(int32_t *)(si + 232) = s.tcp ? 2 : 1;  // SOCKINFO_TCP, SOCKINFO_IN
+	uint8_t *in = si + 240;                  // in_sockinfo, ports in network order
+	*(int32_t *)(in + 0) = htons((uint16_t)s.fport);
+	*(int32_t *)(in + 4) = htons((uint16_t)s.lport);
+	in[24] = s.v6 ? 2 : 1;                   // INI_IPV6, INI_IPV4
+	if (s.v6) {
+		memcpy(in + 32, s.faddr, 16);
+		memcpy(in + 48, s.laddr, 16);
+	} else {
+		memcpy(in + 44, s.faddr, 4);
+		memcpy(in + 60, s.laddr, 4);
+	}
+	if (s.tcp)
+		*(int32_t *)(in + 80) = s.state < 12 ? tcp_states[s.state] : 0;
+	return 792;
+}
+
 long darwin_proc_info(long call, long pid, long flavor, long arg, void *buf, size_t size, long (*pid_in)(long),
                       long (*pid_out)(long))
 {
 	struct proc_stat p;
 
-	(void)arg;
 	if (call == 1) { // PROC_INFO_CALL_LISTPIDS: every live process
 		uint32_t pairs[512];
 		int n = machc_list_pids(pairs, 256);
@@ -1072,9 +1183,37 @@ long darwin_proc_info(long call, long pid, long flavor, long arg, void *buf, siz
 			}
 		return out;
 	}
+	if (call == 3) { // PROC_INFO_CALL_PIDFDINFO
+		if (flavor != 3)
+			return -ENOTSUP;
+		return fd_socketinfo(pid_in(pid), (int)arg, buf, size);
+	}
 	if (call != 2)
 		return -ENOTSUP;
 	long lp = pid_in(pid);
+	if (flavor == 1) { // PROC_PIDLISTFDS: struct proc_fdinfo, fd and PROX_FDTYPE_*
+		char path[64];
+		DIR *d;
+		long out = 0;
+		snprintf(path, sizeof(path), "/proc/%ld/fd", lp);
+		if (!(d = opendir(path)))
+			return -ESRCH;
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			unsigned long ino;
+			int fd = atoi(e->d_name);
+			uint32_t kind;
+			if (e->d_name[0] < '0' || e->d_name[0] > '9' || (kind = fd_kind(lp, fd, &ino)) == ~0u)
+				continue;
+			if (buf && (size_t)(out + 8) <= size) {
+				int32_t rec[2] = {fd, (int32_t)kind};
+				memcpy((uint8_t *)buf + out, rec, 8);
+			}
+			out += 8;
+		}
+		closedir(d);
+		return buf && (size_t)out > size ? (long)(size & ~7ul) : out;
+	}
 	if (flavor == 13)
 		return darwin_proc_shortinfo(lp, pid_out, buf, size);
 	if (read_stat(lp, &p) != 0)
