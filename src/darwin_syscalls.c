@@ -2364,15 +2364,15 @@ static long sb_precheck(long number, long *a)
 	}
 }
 
-// a named POSIX semaphore's name as a host one: a single leading slash, the rest flat
+// a named POSIX semaphore's name as a host one: a single leading slash, the rest flat, under the session's broker so
+// a killed session's semaphores never reach the next one and its broker's sweep can remove them
 static const char *sem_name(const char *name, char *out, size_t size)
 {
 	size_t k = 0;
 
 	if (!name)
 		return NULL;
-	out[k++] = '/';
-	out[k++] = 'p', out[k++] = 'd', out[k++] = '.';
+	k = (size_t)snprintf(out, size, "/pd.%u.", (unsigned)machc_broker_pid());
 	for (const char *c = name; *c && k < size - 1; c++)
 		if (!(c == name && *c == '/'))
 			out[k++] = *c == '/' ? '_' : *c;
@@ -2458,10 +2458,10 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		long b[6] = { a[1], a[2], a[3], a[4], a[5], 0 };
 		return a[0] > 0 && a[0] != 0 ? unix_call(a[0], b, uc) : -ENOSYS;
 	}
-	case 266: case 267: { // shm_open, shm_unlink: a file under /dev/shm, the name made flat
+	case 266: case 267: { // shm_open, shm_unlink: a file under /dev/shm, the name made flat and named for the session's broker
 		char shm[300];
 		const char *n = (const char *)a[0];
-		size_t k = (size_t)snprintf(shm, sizeof(shm), "/dev/shm/pdlinux.%d.", (int)getuid());
+		size_t k = (size_t)snprintf(shm, sizeof(shm), "/dev/shm/pdlinux.%u.%u.ps.", (unsigned)getuid(), (unsigned)machc_broker_pid());
 		for (; *n && k < sizeof(shm) - 1; n++)
 			shm[k++] = *n == '/' ? '_' : *n;
 		shm[k] = 0;

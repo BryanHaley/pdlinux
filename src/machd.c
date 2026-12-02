@@ -1595,10 +1595,11 @@ static void unlink_entries(void)
 		}
 }
 
-// the files a broker that is gone left behind: the ones named for a process that no longer runs
+// the files a broker that is gone left behind: memory entries, shared memory and semaphores named for a process that no
+// longer runs
 static void sweep_entries(void)
 {
-	char prefix[48], path[128];
+	char prefix[48], path[300];
 	struct dirent *e;
 	DIR *dir = opendir("/dev/shm");
 
@@ -1608,9 +1609,20 @@ static void sweep_entries(void)
 	while ((e = readdir(dir))) {
 		unsigned pid;
 		char tail[16];
+		struct stat st;
 
-		if (strncmp(e->d_name, prefix, strlen(prefix)) != 0 || sscanf(e->d_name + strlen(prefix), "%u.%15s", &pid, tail) != 2 ||
-		    strncmp(tail, "me", 2) != 0 || pid == (unsigned)getpid())
+		if (strncmp(e->d_name, prefix, strlen(prefix)) == 0) {
+			if (sscanf(e->d_name + strlen(prefix), "%u.%15s", &pid, tail) != 2 ||
+			    (strncmp(tail, "me", 2) != 0 && strncmp(tail, "ps.", 3) != 0))
+				continue;
+		} else if (strncmp(e->d_name, "sem.pd.", 7) == 0) {
+			// glibc's file for a semaphore; other users' are not this broker's to remove
+			if (sscanf(e->d_name + 7, "%u.%15s", &pid, tail) != 2 || fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+			    st.st_uid != getuid())
+				continue;
+		} else
+			continue;
+		if (pid == 0 || pid == (unsigned)getpid())
 			continue;
 		if (kill((pid_t)pid, 0) == 0 || errno != ESRCH)
 			continue;

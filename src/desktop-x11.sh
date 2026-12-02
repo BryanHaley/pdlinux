@@ -114,8 +114,8 @@ stop() {
 		esac
 	fi
 	rm -f $pids $run/pdlinux-machd.sock $run/pdlinux-machd.sock.pid
-	# only the memory of this run's broker: another desktop's surfaces live in the same directory
-	[ -z "${mpid:-}" ] || rm -f /dev/shm/pdlinux.$(id -u).$mpid.me*
+	# only the memory and semaphores of this run's broker: another desktop's live in the same directory
+	[ -z "${mpid:-}" ] || rm -f /dev/shm/pdlinux.$(id -u).$mpid.me* /dev/shm/pdlinux.$(id -u).$mpid.ps.* /dev/shm/sem.pd.$mpid.*
 }
 
 case ${1:-} in
