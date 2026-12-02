@@ -208,11 +208,25 @@ static int gpu_path(const char *p)
 	return strstr(p, "/.cache/mesa_shader_cache") || strstr(p, "/.cache/radv_builtin_shaders");
 }
 
+// the X display stands where macOS has the window server's Mach services, which a GPU process profile reaches for
+// CAContext: its socket and the Xauthority file it is opened with are open to every profile
+static int display_path(const char *p)
+{
+	static const char x11[] = "/tmp/.X11-unix/";
+	const char *xauth = getenv("XAUTHORITY");
+
+	if (!strncmp(p, "/Volumes/Linux", 14))
+		p += 14;
+	if (xauth && !strncmp(xauth, "/Volumes/Linux", 14))
+		xauth += 14;
+	return !strncmp(p, x11, sizeof(x11) - 1) || (xauth && *xauth && !strcmp(p, xauth));
+}
+
 long sandbox_check_path(uint32_t ops, const char *guest)
 {
 	if (!sb.active || !ops)
 		return 0;
-	if (guest && gpu_path(guest))
+	if (guest && (gpu_path(guest) || display_path(guest)))
 		return 0;
 	if (decide(ops, match_path, guest))
 		return 0;
@@ -249,6 +263,8 @@ long sandbox_check_net(uint32_t ops, int ip, int loopback, int protocol, const c
 	struct net_subject s = { ip, loopback, protocol, unix_path };
 
 	if (!sb.active)
+		return 0;
+	if (unix_path && display_path(unix_path))
 		return 0;
 	if (decide(ops, match_net, &s))
 		return 0;
