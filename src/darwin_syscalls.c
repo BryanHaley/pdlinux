@@ -3574,7 +3574,7 @@ static void describe(const char *what, unsigned long addr)
 	while (fgets(line, sizeof(line), maps)) {
 		unsigned long lo, hi, off;
 		char path[400] = "";
-		if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %399s", &lo, &hi, &off, path) >= 3 && addr >= lo && addr < hi) {
+		if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %399[^\n]", &lo, &hi, &off, path) >= 3 && addr >= lo && addr < hi) {
 			const char *name = strrchr(path, '/');
 			pd_log("pdlinux:   %s %lx = %s+0x%lx\n", what, addr, name ? name + 1 : (path[0] ? path : "?"), addr - lo + off);
 			break;
