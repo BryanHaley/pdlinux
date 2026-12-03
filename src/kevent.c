@@ -47,6 +47,7 @@
 #define EV_ENABLE 0x0004
 #define EV_DISABLE 0x0008
 #define EV_ONESHOT 0x0010
+#define EV_EOF 0x8000
 #define EV_CLEAR 0x0020
 #define EV_RECEIPT 0x0040
 #define EV_DISPATCH 0x0080
@@ -120,7 +121,7 @@ static pthread_cond_t kq_cond = PTHREAD_COND_INITIALIZER;
 static int engine_started;
 
 // workloops: each has at most one worker at a time; a thread request or a ready knote starts one when none runs
-#define MAX_WORKLOOPS 128
+#define MAX_WORKLOOPS 1024
 static struct workloop {
 	uint64_t id;
 	int busy, requested;
@@ -138,6 +139,17 @@ static struct workloop *workloop(uint64_t id, int make)
 			return &workloops[i];
 		if (!workloops[i].id && !free_slot)
 			free_slot = &workloops[i];
+	}
+	// a queue's workloop with no worker, request or knote left is gone: its slot takes the new one
+	for (int i = 0; i < MAX_WORKLOOPS && make && !free_slot; i++) {
+		struct workloop *w = &workloops[i];
+		if (w->busy || w->requested)
+			continue;
+		int knotes = 0;
+		for (int j = 0; j < NKNOTES && !knotes; j++)
+			knotes = KN(j).used && KN(j).wl == w->id;
+		if (!knotes)
+			free_slot = w;
 	}
 	if (!make || !free_slot)
 		return NULL;
@@ -372,7 +384,8 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	}
 	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
-	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL || e->filter == EVFILT_VNODE;
+	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL || e->filter == EVFILT_VNODE ||
+	            (e->filter == EVFILT_PROC && e->fflags == NOTE_EXIT);
 
 	// the workqueue kqueue refuses what it cannot deliver, as libdispatch expects; a kqueue() kqueue keeps the
 	// registration (signals, processes, files, Mach ports) and it simply never fires yet
@@ -567,8 +580,10 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 			k->vnfired = 0;
 		}
 		if (k->ev.filter == EVFILT_PROC) {
+			// a process exits once: the event says the knote is gone, as the kernel's does, so nobody deletes it again
 			out[n].fflags = NOTE_EXIT;
-			k->ev.flags |= EV_ONESHOT; // a process exits once
+			out[n].flags |= EV_EOF | EV_ONESHOT;
+			k->ev.flags |= EV_ONESHOT;
 		}
 		if (k->ev.filter == EVFILT_MACHPORT && (k->ev.fflags & 0x2) && k->ev.ext[0] && k->ev.ext[1]) {
 			// a buffer came with the knote: the message is received into it, as the kernel does, and the
