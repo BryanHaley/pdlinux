@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "arch.h"
+#include "darwin_syscalls.h"
 #include "signals.h"
 #include "threads.h"
 
@@ -271,6 +272,19 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 		}
 #endif
 		return;
+	}
+	// PDLINUX_TRACE_FAULTS: a fault the program handles itself is reported too, its crash handler may hide it
+	if ((lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL) && getenv("PDLINUX_TRACE_FAULTS")) {
+		pd_log("pdlinux: [%d] signal %d at %p goes to the program's handler\n", (int)gettid(), lsig, si->si_addr);
+#ifdef PD_ARM64
+		pd_describe_fault("pc", (unsigned long)lc->uc_mcontext.pc);
+		unsigned long *fp = (unsigned long *)lc->uc_mcontext.regs[29];
+#else
+		pd_describe_fault("rip", (unsigned long)g[REG_RIP]);
+		unsigned long *fp = (unsigned long *)g[REG_RBP];
+#endif
+		for (int i = 0; i < 16 && fp && ((unsigned long)fp & 7) == 0 && (unsigned long)fp > 0x1000; i++, fp = (unsigned long *)fp[0])
+			pd_describe_fault("ret", fp[1]);
 	}
 	memset(&info, 0, sizeof(info));
 	info.signo = dsig;

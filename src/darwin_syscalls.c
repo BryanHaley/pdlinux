@@ -3564,6 +3564,10 @@ struct kernel_sigaction {
 #define SA_RESTORER_FLAG 0x04000000
 
 // an address as the file it was mapped from and the offset in it, read from /proc/self/maps
+static void describe(const char *what, unsigned long addr);
+// for signals.c: where a fault happened, by image and symbol
+void pd_describe_fault(const char *what, unsigned long addr) { describe(what, addr); }
+
 static void describe(const char *what, unsigned long addr)
 {
 	char line[512];
