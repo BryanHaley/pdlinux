@@ -2624,6 +2624,15 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return getattrlist_volume(NULL, (int)a[0], (const void *)a[1], (void *)a[2], a[3]);
 		return darwin_getattrlist((int)a[0], NULL, (const void *)a[1], (void *)a[2], a[3], a[4]);
 	case 461: return darwin_getattrlistbulk((int)a[0], (const void *)a[1], (void *)a[2], a[3], a[4]);
+	case 540: case 541: case 542: case 543: {
+		int fd = (int)a[0], count = (int)a[2];
+		const struct iovec *iov = (const struct iovec *)a[1];
+		off_t offset = (off_t)a[3];
+		ssize_t r = (number == 540 || number == 542) ? preadv(fd, iov, count, offset) :
+		    pwritev(fd, iov, count, offset);
+
+		return r < 0 ? -errno : r;
+	}
 	case 153: case 414: return raw(SYS_pread64, a[0], a[1], a[2], a[3], 0, 0);
 	// the guarded descriptor calls: the guard is not checked, the call is the plain one
 	case 441: return raw(SYS_openat, AT_FDCWD, (long)rooted((const char *)a[0], buf, sizeof(buf)), linux_open_flags(a[3]), a[4], 0, 0);
@@ -2909,6 +2918,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	}
 	case 142: return darwin_gethostuuid((uint8_t *)a[0]);
 	case 428: return 0; // audit_session_self: no audit sessions, a null port as with auditing off
+	case 429: return -EINVAL; // audit_session_join: there are no audit session ports
 	case 357: case 358: // getaudit_addr, setaudit_addr: auditing is off
 		if (number == 357 && a[0])
 			memset((void *)a[0], 0, (size_t)a[1]);
