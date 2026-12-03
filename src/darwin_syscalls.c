@@ -2727,12 +2727,21 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 		switch (a[0]) {
 		case 0x20: case 0x30: return darwin_workq_request((int)a[2], (uint64_t)a[3]);
 		case 0x40: // THREAD_KEVENT_RETURN(events, count): what the worker hands back goes in as changes, then it parks
-			darwin_kevent_changes((const struct kevent_qos_s *)a[1], (int)a[2], NULL, 0, 0);
-			/* fall through */
-		case 0x100: // THREAD_WORKLOOP_RETURN(events, count): the same for a workloop worker, then the workloop is free
-			if (a[0] == 0x100)
-				darwin_kevent_workloop_return(darwin_workq_current_workloop(), (const struct kevent_qos_s *)a[1], (int)a[2]);
-			/* fall through */
+		case 0x100: { // THREAD_WORKLOOP_RETURN(events, count): the same for a workloop worker, then the workloop is free
+			// changes that failed come back to the worker as its next events instead
+			struct kevent_qos_s errs[16];
+			uint64_t regs[8];
+			int nerr = a[0] == 0x100
+			               ? darwin_kevent_workloop_return(darwin_workq_current_workloop(), (const struct kevent_qos_s *)a[1],
+			                                               (int)a[2], errs, 16)
+			               : (int)darwin_kevent_changes((const struct kevent_qos_s *)a[1], (int)a[2], errs, 16, 0);
+			if (nerr > 0)
+				darwin_workq_reenter(regs, errs, nerr);
+			else
+				darwin_workq_park(regs);
+			threads_set_entry_regs(uc, regs);
+			return NO_ERRNO_DONE;
+		}
 		case 0x04: {
 			uint64_t regs[8];
 			darwin_workq_park(regs);

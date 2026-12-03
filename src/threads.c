@@ -342,6 +342,7 @@ static int npending, nparked;
 
 // this worker's pthread and stack, kept for a reuse
 static __thread uint64_t wq_self, wq_stacklow, wq_wl;
+static __thread uint32_t wq_cur_flags;
 
 uint64_t darwin_workq_current_workloop(void)
 {
@@ -383,6 +384,7 @@ static void wq_entry(struct entry *e, const struct request *r)
 
 	is_manager = (r->flags & WQ_FLAG_MANAGER) != 0;
 	wq_wl = r->wl;
+	wq_cur_flags = r->flags & ~WQ_FLAG_THREAD_REUSE;
 	if (r->n > 0 || r->wl) {
 		// room for a whole list, as the kernel leaves it: libdispatch writes the events it hands back there
 		list = (wq_self - WQ_KEVENT_LIST_LEN * sizeof(struct kevent_qos_s)) & ~15ull;
@@ -545,6 +547,21 @@ int darwin_workq_park(uint64_t *regs)
 	wq_entry(&e, &r);
 	memcpy(regs, &e, 8 * sizeof(uint64_t));
 	return 1;
+}
+
+// a kevent worker whose handed-back changes failed: it stays bound and starts again with the errors as its events,
+// as the kernel returns them instead of parking it
+void darwin_workq_reenter(uint64_t *regs, const struct kevent_qos_s *events, int n)
+{
+	struct request r;
+	struct entry e;
+
+	r.flags = wq_cur_flags | WQ_FLAG_THREAD_REUSE;
+	r.wl = wq_wl;
+	r.n = n > WQ_MAX_EVENTS ? WQ_MAX_EVENTS : n;
+	memcpy(r.ev, events, (size_t)r.n * sizeof(*events));
+	wq_entry(&e, &r);
+	memcpy(regs, &e, 8 * sizeof(uint64_t));
 }
 
 // a forked child: no workqueue threads came along, parked or pending

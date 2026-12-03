@@ -41,6 +41,12 @@
 #define NOTE_WL_THREAD_REQUEST 0x01
 #define NOTE_WL_SYNC_WAIT 0x04
 #define NOTE_WL_SYNC_WAKE 0x08
+#define NOTE_WL_IGNORE_ESTALE 0x100
+#define EVFILT_MEMORYSTATUS (-14)
+
+// errors go back in Darwin's numbering
+#define DARWIN_ENOTSUP 45
+#define DARWIN_ESTALE 70
 
 #define EV_ADD 0x0001
 #define EV_DELETE 0x0002
@@ -315,9 +321,17 @@ static void user_fflags(struct knote *k, uint32_t f)
 
 // a change on a workloop itself. A thread request asks for its worker; ownership and priority updates have
 // nothing to track here. A sync wait blocks the caller until a sync wake for the same ident, or its removal
-static int apply_workloop(uint64_t wl, const struct kevent_qos_s *e)
+static int apply_workloop(uint64_t wl, struct kevent_qos_s *e)
 {
 	if (e->fflags & NOTE_WL_THREAD_REQUEST) {
+		// the change holds only while the queue state at ext[1] matches ext[3] under the mask in ext[2], so an
+		// enqueue that raced a leaving worker keeps its request. ext[3] comes back as the state found
+		uint64_t addr = e->ext[1], mask = e->ext[2], want = e->ext[3];
+		if (addr && mask) {
+			e->ext[3] = __atomic_load_n((uint64_t *)addr, __ATOMIC_SEQ_CST);
+			if ((e->ext[3] & mask) != (want & mask))
+				return (e->fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : DARWIN_ESTALE;
+		}
 		struct workloop *w = workloop(wl, !(e->flags & EV_DELETE));
 		if (!w)
 			return e->flags & EV_DELETE ? 0 : ENOMEM;
@@ -368,7 +382,7 @@ static int apply_workloop(uint64_t wl, const struct kevent_qos_s *e)
 }
 
 // one change: 0 or a positive errno for an EV_ERROR event
-static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
+static int apply(int kq, uint64_t wl, struct kevent_qos_s *e)
 {
 	if (e->filter == EVFILT_WORKLOOP)
 		return apply_workloop(wl, e);
@@ -385,12 +399,13 @@ static int apply(int kq, uint64_t wl, const struct kevent_qos_s *e)
 	struct knote *k = find(kq, wl, e);
 	int known = e->filter == EVFILT_TIMER || e->filter == EVFILT_USER || e->filter == EVFILT_READ || e->filter == EVFILT_WRITE ||
 	            e->filter == EVFILT_MACHPORT || e->filter == EVFILT_SIGNAL || e->filter == EVFILT_VNODE ||
-	            (e->filter == EVFILT_PROC && e->fflags == NOTE_EXIT);
+	            (e->filter == EVFILT_PROC && e->fflags == NOTE_EXIT) ||
+	            e->filter == EVFILT_MEMORYSTATUS; // memory pressure never comes here, so it never fires
 
 	// the workqueue kqueue refuses what it cannot deliver, as libdispatch expects; a kqueue() kqueue keeps the
 	// registration (signals, processes, files, Mach ports) and it simply never fires yet
 	if (!known && kq == 0)
-		return ENOTSUP;
+		return DARWIN_ENOTSUP;
 	if (e->flags & EV_DELETE) {
 		if (!k)
 			return ENOENT;
@@ -609,7 +624,11 @@ static int collect(int kq, uint64_t wl, struct kevent_qos_s *out, int max, uint6
 		n++;
 		if (k->ev.filter == EVFILT_USER && (k->ev.flags & EV_CLEAR))
 			k->fired = 0;
-		if (k->ev.flags & EV_ONESHOT)
+		// a oneshot EV_DISPATCH|EV_UDATA_SPECIFIC knote stays, disabled, until its owner deletes it, as the
+		// kernel defers that drop
+		if ((k->ev.flags & EV_ONESHOT) && (k->ev.flags & (EV_DISPATCH | EV_UDATA_SPECIFIC)) == (EV_DISPATCH | EV_UDATA_SPECIFIC))
+			k->enabled = 0;
+		else if (k->ev.flags & EV_ONESHOT)
 			knote_free(k);
 		else if (k->ev.flags & EV_DISPATCH)
 			k->enabled = 0;
@@ -709,13 +728,14 @@ static long changes_on(uint64_t wl, const struct kevent_qos_s *changes, int ncha
 	pthread_mutex_lock(&kq_lock);
 	start_engine();
 	for (int i = 0; i < nchanges; i++) {
-		int err = apply(0, wl, &changes[i]);
+		struct kevent_qos_s c = changes[i];
+		int err = apply(0, wl, &c);
 		if (getenv("PDLINUX_TRACE"))
 			pd_log("pdlinux:   kevent wl %llx ident %llx filter %d flags %x fflags %x data %lld qos %x -> %d\n",
 			        (unsigned long long)wl, (unsigned long long)changes[i].ident, changes[i].filter, changes[i].flags, changes[i].fflags,
 			        (long long)changes[i].data, changes[i].qos, err);
 		if ((err || (changes[i].flags & EV_RECEIPT)) && out && nerr < nout) {
-			out[nerr] = changes[i];
+			out[nerr] = c;
 			out[nerr].flags |= EV_ERROR;
 			out[nerr].data = err;
 			nerr++;
@@ -747,16 +767,21 @@ long darwin_kevent_id(uint64_t id, const struct kevent_qos_s *changes, int nchan
 	return changes_on(id, changes, nchanges, out, nout);
 }
 
-// a workloop worker is done: what it hands back goes in as changes, and the workloop may get its next worker
-void darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *changes, int nchanges)
+// a workloop worker is done: what it hands back goes in as changes, and the workloop may get its next worker.
+// Changes that failed come back in errs, and then the worker keeps the workloop and gets them as its events
+int darwin_kevent_workloop_return(uint64_t id, const struct kevent_qos_s *changes, int nchanges,
+                                  struct kevent_qos_s *errs, int nerrs)
 {
-	changes_on(id, changes, nchanges, NULL, 0);
+	int n = (int)changes_on(id, changes, nchanges, errs, nerrs);
+	if (n > 0)
+		return n;
 	pthread_mutex_lock(&kq_lock);
 	struct workloop *w = workloop(id, 0);
 	if (w)
 		w->busy = 0;
 	pthread_cond_broadcast(&kq_cond);
 	pthread_mutex_unlock(&kq_lock);
+	return 0;
 }
 
 // kqueue(): an eventfd stands for it, so close, dup and inheritance behave; the engine keys its knotes by it
@@ -828,7 +853,8 @@ long darwin_kevent_fd(int fd, const struct kevent_qos_s *changes, int nchanges, 
 	uint64_t end = timeout_ns < 0 ? UINT64_MAX : now_ns() + (uint64_t)timeout_ns;
 	pthread_mutex_lock(&kq_lock);
 	for (int i = 0; i < nchanges; i++) {
-		int err = apply(kq, 0, &changes[i]);
+		struct kevent_qos_s c = changes[i];
+		int err = apply(kq, 0, &c);
 		if ((err || (changes[i].flags & EV_RECEIPT)) && n < nout) {
 			out[n] = changes[i];
 			out[n].flags |= EV_ERROR;
