@@ -2739,6 +2739,9 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 304: return psynch_cvsignal(a[0], a[1], 0);
 	// psynch_cvwait(cv, lsgen, ugen, mutex, mugen, flags, sec, nsec): the last two are on the stack in Darwin's ABI
 	case 305: return psynch_cvwait(a[0], a[1], a[3], a[4], stack_arg(uc, 0), (int32_t)stack_arg(uc, 1));
+	// psynch_rw_rdlock and psynch_rw_wrlock(rwlock, lgenval, ugenval, rw_wc, flags), psynch_rw_unlock(rwlock, ...same)
+	case 306: case 307: return psynch_rwwait(a[0], (uint32_t)a[1], (int)a[4], number == 307);
+	case 308: return psynch_rwunlock(a[0], (int)a[4]);
 	case 312: return 0; // psynch_cvclrprepost: nothing is preposted here
 	// kevent_qos(kq, changes, nchanges, events, nevents, data_out, data_available, flags): the workqueue kqueue (-1)
 	case 362: return darwin_kqueue();

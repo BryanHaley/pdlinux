@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -158,13 +159,65 @@ long psynch_mutexdrop(uint64_t mutex)
 	return 0;
 }
 
+#define PTHRW_INC 0x100
+#define PTHRW_COUNT_MASK 0xffffff00u
+// Darwin's LP64 pthread_rwlock_s places L, S and U at the first 16-byte boundary
+// at or after rw_seq (offset 32). S counts grants and U counts releases.
+#define RWLOCK_SEQ_OFFSET 32
+#define RWLOCK_PROCESS_SHARED 0x10
+#define RWLOCK_KERNEL 0x01
+#define RWLOCK_EXCLUSIVE 0x02
+#define RWLOCK_HANDOFF 0x02
+
+static uintptr_t rwlock_seq_word(uint64_t rwlock)
+{
+	return ((rwlock + RWLOCK_SEQ_OFFSET + 15) & ~(uintptr_t)15) + sizeof(uint32_t);
+}
+
+long psynch_rwwait(uint64_t rwlock, uint32_t lgen, int flags, int exclusive)
+{
+	uint32_t ticket = lgen & PTHRW_COUNT_MASK;
+	uintptr_t seq = rwlock_seq_word(rwlock);
+	int wait = flags & RWLOCK_PROCESS_SHARED ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE;
+
+	if (rwlock == 0 || seq < rwlock)
+		return -EFAULT;
+
+	for (;;) {
+		uint32_t words[2];
+		struct iovec local = { words, sizeof(words) };
+		struct iovec remote = { (void *)seq, sizeof(words) };
+		ssize_t n = syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0);
+
+		if (n != sizeof(words))
+			return n < 0 ? -errno : -EFAULT;
+
+		// Grant one queued ticket per handoff. Even for a reader keep K set so
+		// new readers cannot skip the queue in libpthread's fast path.
+		if ((words[0] & RWLOCK_HANDOFF) && (words[0] & PTHRW_COUNT_MASK) == words[1] &&
+		    words[1] + PTHRW_INC == ticket)
+			return PTHRW_INC | RWLOCK_KERNEL | (exclusive ? RWLOCK_EXCLUSIVE : 0);
+
+		if (syscall(SYS_futex, (void *)seq, wait, words[0], NULL, NULL, 0) < 0 && errno != EAGAIN)
+			return -errno;
+	}
+}
+
+long psynch_rwunlock(uint64_t rwlock, int flags)
+{
+	uintptr_t seq = rwlock_seq_word(rwlock);
+	int wake = flags & RWLOCK_PROCESS_SHARED ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE;
+
+	if (rwlock == 0 || seq < rwlock)
+		return -EFAULT;
+	return syscall(SYS_futex, (void *)seq, wake, 0x7fffffff, NULL, NULL, 0) < 0 ? -errno : 0;
+}
+
 // psynch condition variables, as libpthread uses them: each waiter registers in user space with a ticket, the cv's L
 // count after its own increment, and then makes the system call; a signal passes the L count as the signaller sees it,
 // which includes waiters that have not reached the system call yet. The kernel side keeps S, how far the signals have
 // come: a waiter is satisfied once S has reached its ticket, so a signal that lands before the wait is not lost, and a
 // broadcast takes S to L. The tickets and S count in PTHRW_INC steps and wrap
-#define PTHRW_INC 0x100
-#define PTHRW_COUNT_MASK 0xffffff00u
 #define CV_SLOTS 4096
 
 static struct cv_state {
