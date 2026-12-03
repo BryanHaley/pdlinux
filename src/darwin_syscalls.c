@@ -3602,7 +3602,19 @@ static void describe(const char *what, unsigned long addr)
 		char path[400] = "";
 		if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %399[^\n]", &lo, &hi, &off, path) >= 3 && addr >= lo && addr < hi) {
 			const char *name = strrchr(path, '/');
-			pd_log("pdlinux:   %s %lx = %s+0x%lx\n", what, addr, name ? name + 1 : (path[0] ? path : "?"), addr - lo + off);
+			// an image's offset counts from its Mach header, its lowest mapping, as atos -l does: a file offset
+			// would include a fat file's slice offset
+			unsigned long base = lo - off;
+			if (path[0] == '/') {
+				char l2[512], p2[400];
+				unsigned long lo2, hi2;
+				rewind(maps);
+				base = lo;
+				while (fgets(l2, sizeof(l2), maps))
+					if (sscanf(l2, "%lx-%lx %*s %*s %*s %*s %399[^\n]", &lo2, &hi2, p2) == 3 && !strcmp(p2, path) && lo2 < base && lo - lo2 < (1ul << 32))
+						base = lo2;
+			}
+			pd_log("pdlinux:   %s %lx = %s+0x%lx\n", what, addr, name ? name + 1 : (path[0] ? path : "?"), addr - base);
 			break;
 		}
 	}
