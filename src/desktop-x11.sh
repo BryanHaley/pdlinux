@@ -124,6 +124,13 @@ start)
 	[ -x "$root/sbin/launchd" ] || { echo "desktop-x11.sh: no launchd in $root" >&2; exit 1; }
 	mkdir -p $run && chmod 700 $run
 	stop
+	# Preserve the guest's preferences and seed the system language on first use
+	prefs=Library/Preferences/.GlobalPreferences.plist
+	prefs_dst=${PDLINUX_STATE:-$run/pdlinux-state}/$prefs
+	if [ -f "$root/$prefs" ] && [ ! -e "$prefs_dst" ] && [ ! -L "$prefs_dst" ]; then
+		mkdir -p "${prefs_dst%/*}"
+		(set -C; cat "$root/$prefs" > "$prefs_dst")
+	fi
 	# the tree's own jobs that make a desktop, argon-session (compositor, Dock, MenuBar, Terminal) and the console login,
 	# are switched off in launchd's overrides database, so the host's window manager is the only shell
 	for db in $run/pdlinux-state/var/db/launchd/org.puredarwin.launchd $run/pdlinux-state/var/db/launchd/com.apple.launchd; do

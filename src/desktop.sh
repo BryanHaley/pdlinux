@@ -165,6 +165,13 @@ start)
 	[ -x "$root/sbin/launchd" ] || { echo "desktop.sh: no launchd in $root" >&2; exit 1; }
 	mkdir -p $run && chmod 700 $run
 	stop
+	# Preserve the guest's preferences and seed the system language on first use
+	prefs=Library/Preferences/.GlobalPreferences.plist
+	prefs_dst=${PDLINUX_STATE:-$run/pdlinux-state}/$prefs
+	if [ -f "$root/$prefs" ] && [ ! -e "$prefs_dst" ] && [ ! -L "$prefs_dst" ]; then
+		mkdir -p "${prefs_dst%/*}"
+		(set -C; cat "$root/$prefs" > "$prefs_dst")
+	fi
 	if [ -n "${PD_SWAY:-}" ]; then
 		rm -f $run/wayland-[0-9]*
 		{ [ -z "$size" ] || printf 'output * resolution %s\n' "$size"
