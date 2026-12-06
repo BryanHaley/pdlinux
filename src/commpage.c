@@ -186,7 +186,9 @@ void commpage_map(void)
 	uint8_t *page = mmap((void *)COMMPAGE_BASE, COMMPAGE_SIZE, PROT_READ | PROT_WRITE,
 	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
 
-	if (page == MAP_FAILED || (uint64_t)page != COMMPAGE_BASE) {
+	// a host that keeps this address for itself (elftrans on macOS, where it is the host's commpage) places the page
+	// elsewhere and points the Darwin code it maps there: the page is filled where it was put
+	if (page == MAP_FAILED) {
 		pd_log("pdlinux: cannot map the commpage at %llx\n", COMMPAGE_BASE);
 		return;
 	}
