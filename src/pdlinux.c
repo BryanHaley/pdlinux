@@ -336,7 +336,10 @@ static void exec_shebang_or_elf(const char *path, int argc, char **argv, char **
 	nargv[i++] = rooted_interp;
 	if (arg)
 		nargv[i++] = arg;
-	nargv[i++] = (char *)path;
+	// the interpreter is a guest program and opens the script by the guest's name for it: the host path may lie
+	// where the guest sees something else, /Users on a macOS host
+	char guest_script[4096];
+	nargv[i++] = (char *)pdlinux_guest_path(path, guest_script, sizeof(guest_script));
 	for (int k = 1; k < argc; k++)
 		nargv[i++] = argv[k];
 	execve(self, nargv, envp);
