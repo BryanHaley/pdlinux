@@ -1092,6 +1092,19 @@ static int root_new_file(const char *path, const char *host, char *out, size_t s
 	return snprintf(out, size, "%s%s", hostdir, slash) < (int)size;
 }
 
+// a Darwin host (macOS under elftrans, or PureDarwin itself) has a /System, /Library, /usr and /Applications of its own
+// where a Linux host has none: there a path the root does not hold is missing, not the host's file of that name, or the
+// guest would load the host's frameworks. The host's devices and process files stay the host's, and all of the host is
+// under /Volumes/Linux
+static int host_is_darwin(void)
+{
+	static int known = -1;
+
+	if (known < 0)
+		known = access("/System/Library/CoreServices/SystemVersion.plist", F_OK) == 0;
+	return known;
+}
+
 static __thread int base_nofollow; // the caller acts on a link itself, for the lookup inside the root
 static const char *rooted_base(const char *path, char *buf, size_t size)
 {
@@ -1177,9 +1190,14 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 		snprintf(root_buf, size, "%s%s", leak, slash ? slash : "");
 		if (faccessat(AT_FDCWD, root_buf, F_OK, AT_SYMLINK_NOFOLLOW) != 0)
 			return host;
-	} else if (pd_root_resolve(pd_root, path, base_nofollow, root_buf, size) < 0 && !root_new_file(path, host, root_buf, size))
+	} else if (pd_root_resolve(pd_root, path, base_nofollow, root_buf, size) < 0 && !root_new_file(path, host, root_buf, size)) {
 		// not in the root at all: the host's own path, as /dev and /proc are
-		return host;
+		if (!host_is_darwin() || path_under(path, "/dev") || path_under(path, "/proc") || path_under(path, "/sys"))
+			return host;
+		// on a Darwin host the name stays in the root, where nothing answers to it
+		if (snprintf(root_buf, size, "%s%s", pd_root, path) >= (int)size)
+			return host;
+	}
 	snprintf(buf, size, "%s", root_buf);
 	return buf;
 }
@@ -3286,9 +3304,10 @@ static long mach_call(long number, long *a, ucontext_t *uc)
 			uint64_t reserve = size;
 			if ((a[4] >> 24) == 74 && mask == 0x7fffff)
 				reserve = size > 4096ull << 23 ? size : 4096ull << 23;
-			p = mmap(NULL, reserve + mask, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-			if (p == MAP_FAILED)
+			long q = pd_mmap(NULL, reserve + mask, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0, 0);
+			if (q < 0 && q > -4096)
 				return KERN_NO_SPACE;
+			p = (uint8_t *)q;
 			uint8_t *aligned = (uint8_t *)(((uint64_t)p + mask) & ~mask);
 			if (aligned > p)
 				munmap(p, aligned - p);

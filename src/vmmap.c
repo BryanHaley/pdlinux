@@ -21,10 +21,29 @@ static long raw3(long nr, long a, long b, long c, long d, long e, long f)
 }
 
 #ifndef PD_ARM64
+// A Darwin x86_64 process has nothing below 4 GB, its page zero covers that, and the Swift and Objective-C runtimes
+// count on it: a pointer there is no object (Swift keeps enum cases in those values). Linux places mappings far
+// above, but elftrans on macOS keeps the low 4 GB for what may hold a thread pointer and puts small mappings there:
+// a mapping the host placed that low is asked for again above the Mach-O range
+#define DARWIN_FLOOR 0x100000000ul
+#define DARWIN_HINT 0x1000000000ul
+
 long pd_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, int jit)
 {
 	(void)jit;
-	return raw3(SYS_mmap, (long)addr, (long)len, prot, flags, fd, off);
+	long r = raw3(SYS_mmap, (long)addr, (long)len, prot, flags, fd, off);
+
+	if (addr == NULL && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && r > 0 && (unsigned long)r < DARWIN_FLOOR) {
+		long q = raw3(SYS_mmap, (long)DARWIN_HINT, (long)len, prot, flags, fd, off);
+
+		if (q > 0 && (unsigned long)q >= DARWIN_FLOOR) {
+			raw3(SYS_munmap, r, (long)len, 0, 0, 0, 0);
+			return q;
+		}
+		if (q > 0)
+			raw3(SYS_munmap, q, (long)len, 0, 0, 0, 0);
+	}
+	return r;
 }
 
 long pd_mprotect(void *addr, size_t len, int prot)

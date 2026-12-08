@@ -20,6 +20,7 @@
 #include "arch.h"
 #include "kevent.h"
 #include "threads.h"
+#include "vmmap.h"
 
 #ifndef PR_SET_SYSCALL_USER_DISPATCH
 #define PR_SET_SYSCALL_USER_DISPATCH 59
@@ -408,9 +409,10 @@ static void *wq_worker(void *p)
 
 	free(p);
 	atomic_store(&port_tid[(port >> 8) % MAX_PORTS], (uint32_t)gettid());
-	uint8_t *mem = mmap(NULL, WQ_STACK + pthread_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (mem == MAP_FAILED)
+	long q = pd_mmap(NULL, WQ_STACK + pthread_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 0);
+	if (q < 0 && q > -4096)
 		return NULL;
+	uint8_t *mem = (uint8_t *)q;
 	thread_port = port;
 	if (darwin_thread_trap_setup() != 0)
 		syscall(SYS_exit, 127);
