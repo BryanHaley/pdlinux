@@ -58,9 +58,11 @@ checks the whole path headless, on a private PipeWire with a null sink.
 ## Install
 
 `pdlinux-bundle` is the loader, machd and the PureDarwin system tree together,
-with two commands on your PATH:
+with two commands in its `bin`. Build it to a fixed place and put that on your
+PATH. Building again updates it in place:
 
-    nix profile install .#pdlinux-bundle
+    nix build .#pdlinux-bundle -o ~/.local/share/pdlinux
+    export PATH="$HOME/.local/share/pdlinux/bin:$PATH"
     pdlinux-shell
     pdlinux-run sw_vers
     pdlinux-run ./some-macos-tool --help
@@ -71,6 +73,8 @@ Guest state goes under `$XDG_RUNTIME_DIR/pdlinux`, or
 `~/.local/state/pdlinux` when there's no runtime directory. You don't need to
 set anything, but `PDLINUX_ROOT` and `PD_RUN` still override the tree and the
 state directory. `nix run .#pdlinux-bundle` drops you straight into the shell.
+Don't use `nix profile install` for it, which hasn't been reliable, and don't
+run any of this with `sudo`.
 
 ### Sandbox
 
@@ -109,8 +113,8 @@ only fetches what `cli` adds.
 | `latest` | `docker-image` | `cli` plus the GUI frameworks, Mesa, the desktop and its apps | 349 MB | 1139 MB | 116 MB |
 
 The download sizes are the gzipped layers, which is what a registry would serve.
-`pdlinux-bundle-base` and `pdlinux-bundle-cli` are the matching bundles for
-`nix profile install`.
+`pdlinux-bundle-base` and `pdlinux-bundle-cli` are the matching bundles, built
+the same way as `pdlinux-bundle` above.
 
 The entrypoint is `pdlinux-run` and the default command is a login zsh. It runs
 under Docker's default seccomp profile with no extra flags, and as a non-root
