@@ -139,20 +139,20 @@
         "xnu-loader": "xnu-loader"
       },
       "locked": {
-        "lastModified": 1796278316,
-        "narHash": "sha256-K6RuRzEtAdvnlxfCdsbktZPBpbPiEfHgrkUt+5LJcgU=",
+        "lastModified": 1797195239,
+        "narHash": "sha256-FKpox6K+jJVyQDRL7VBB+xFbcMiz+sf23tQim8mPn1s=",
         "ref": "main",
-        "rev": "aa0d559d30df633967e0e3aeb441ebdfa785f425",
-        "revCount": 2037,
+        "rev": "57bcc7cf1e68f2ed42edd5a89b09737b3ba52746",
+        "revCount": 1785,
         "submodules": true,
         "type": "git",
-        "url": "ssh://git@github.com/PureDarwin/PureDarwin-staging"
+        "url": "https://github.com/PureDarwin/PureDarwin"
       },
       "original": {
         "ref": "main",
         "submodules": true,
         "type": "git",
-        "url": "ssh://git@github.com/PureDarwin/PureDarwin-staging"
+        "url": "https://github.com/PureDarwin/PureDarwin"
       }
     },
     "root": {
@@ -169,11 +169,11 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1792426596,
-        "narHash": "sha256-wIoUvHjCV2TXM/4uVChr+av77hMlsRHJB5AFLostA4U=",
+        "lastModified": 1797195205,
+        "narHash": "sha256-RIpkTOMF1jmm3xzb7IC4YBaW2AtATGpavFjCfMZhjaE=",
         "owner": "PureDarwin",
         "repo": "xnu-loader",
-        "rev": "2e0ccce2bd88eec1194e78eaeb46a91601478555",
+        "rev": "7d0c1fcaacc3f13c7349e16a53f938772ae82cb8",
         "type": "github"
       },
       "original": {
