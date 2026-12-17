@@ -1969,6 +1969,13 @@ static long link_target_read(long number, long a0, long a1, long a2, long a3)
 		const char *g = guest_path(host, guest, sizeof(guest));
 		if (strncmp(g, LINUX_VOLUME "/", sizeof(LINUX_VOLUME)) != 0 || !strncmp(host, "/Volumes/", 9))
 			r = g;
+		// a store target that maps back to this very link would loop, so the guest gets the store path
+		char self[4096], back[4096];
+		ssize_t bn;
+		if (r == g && pd_root && !strncmp(host, "/nix/store/", 11) &&
+		    snprintf(self, sizeof(self), "%s%s", pd_root, g) < (int)sizeof(self) &&
+		    (bn = readlink(self, back, sizeof(back) - 1)) > 0 && (back[bn] = 0, !strcmp(back, host)))
+			r = host;
 	}
 	size_t len = strlen(r);
 	if (len > cap)
