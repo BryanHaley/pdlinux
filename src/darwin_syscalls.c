@@ -1106,6 +1106,37 @@ static int host_is_darwin(void)
 }
 
 static __thread int base_nofollow; // the caller acts on a link itself, for the lookup inside the root
+static const char *rooted_base(const char *path, char *buf, size_t size);
+
+// "x/.." needs x to be there, as the kernel would have it, but the guest path is collapsed before it is mapped: the
+// part before each ".." is looked up first, and a missing one leaves out a host path the kernel fails on as macOS does
+static int dotdot_parents(const char *path, char *out, size_t size)
+{
+	char prefix[4096];
+
+	for (const char *p = strstr(path, "/.."); p; p = strstr(p + 1, "/..")) {
+		size_t n = (size_t)(p - path);
+		if ((p[3] != '/' && p[3] != 0) || n == 0 || n >= sizeof(prefix))
+			continue;
+		memcpy(prefix, path, n);
+		prefix[n] = 0;
+		int saved = base_nofollow;
+		base_nofollow = 0;
+		const char *host = rooted_base(prefix, out, size);
+		base_nofollow = saved;
+		struct stat st;
+		// a link counts as there: one with a guest target is followed later, not by the host kernel
+		if (host && lstat(host, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)))
+			continue;
+		if (host != out)
+			snprintf(out, size, "%s", host ? host : prefix);
+		size_t l = strlen(out);
+		snprintf(out + l, size - l, "/..");
+		return 0;
+	}
+	return 1;
+}
+
 static const char *rooted_base(const char *path, char *buf, size_t size)
 {
 	char clean[4096];
@@ -1115,6 +1146,8 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 		return path;
 	// ".." never leaves the root nor the Linux volume's top, it is settled in the guest's own path
 	if (strstr(path, "/.") && strlen(path) < sizeof(clean)) {
+		if (strstr(path, "/..") && !dotdot_parents(path, buf, size))
+			return buf;
 		collapse(path, clean, sizeof(clean));
 		path = clean;
 	}
