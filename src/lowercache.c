@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "arch.h"
@@ -155,6 +156,17 @@ static const char *cache_dir(void)
 	return dir;
 }
 
+// a copy on a noexec mount (a container's tmpfs /tmp) cannot be mapped as code: then each process lowers its own pages
+static int cache_noexec(void)
+{
+	static int v = -1;
+	struct statvfs sv;
+
+	if (v < 0)
+		v = statvfs(cache_dir(), &sv) == 0 && (sv.f_flag & ST_NOEXEC);
+	return v;
+}
+
 static uint64_t ns(struct timespec t)
 {
 	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
@@ -249,7 +261,7 @@ int pdlinux_lowered_file(int srcfd)
 	char path[1200], tmp[1300];
 
 	if (getenv("PDLINUX_NO_LOWER_CACHE") || fstat(srcfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096 ||
-	    st.st_size > (1ll << 32))
+	    st.st_size > (1ll << 32) || cache_noexec())
 		return -1;
 	fill_identity(&id, &st);
 	name_of(&id, path, sizeof(path));
