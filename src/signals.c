@@ -358,7 +358,11 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	duc.mcsize = sizeof(dmc);
 	duc.mcontext = (uint64_t)&dmc;
 #ifdef PD_ARM64
-	pdlinux_call_handler((void *)actions[dsig].handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
+	uint64_t handler = actions[dsig].handler;
+	// the kernel keeps the emulation's handler for these, so SA_RESETHAND is done here
+	if ((actions[dsig].flags & D_SA_RESETHAND) && (lsig == SIGILL || lsig == SIGTRAP))
+		actions[dsig].handler = 0;
+	pdlinux_call_handler((void *)handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
 #else
 	struct handoff ho = { .selector = &dispatch_selector };
 	stack_t host_ss = { 0 };
@@ -441,6 +445,10 @@ long darwin_sigaction(int sig, const void *nsa, void *osa)
 		ksa.flags |= SA_RESTART;
 	if (n->flags & D_SA_RESETHAND)
 		ksa.flags |= SA_RESETHAND;
+#ifdef PD_ARM64
+	if (lsig == SIGILL || lsig == SIGTRAP)
+		ksa.flags &= ~SA_RESETHAND;
+#endif
 	if (n->flags & D_SA_NOCLDSTOP)
 		ksa.flags |= SA_NOCLDSTOP;
 	if (n->flags & D_SA_NODEFER)
