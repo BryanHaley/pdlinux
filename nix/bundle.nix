@@ -134,7 +134,9 @@ rec {
     contents = [ bundle ];
     extraCommands = "mkdir -p tmp root && chmod 1777 tmp";
     config = {
-      Entrypoint = [ "${run}/bin/pdlinux-run" ];
+      # tini as pid 1: Linux drops signals sent to pid 1 that it has no handler for, kill -KILL $$ included.
+      # -s keeps it quiet when docker run --init already put another init there
+      Entrypoint = [ "${pkgs.tini}/bin/tini" "-s" "--" "${run}/bin/pdlinux-run" ];
       Cmd = [ "/bin/zsh" "-l" ];
       Env = [ "HOME=/root" "TERM=xterm-256color" ];
       WorkingDir = "/root";
