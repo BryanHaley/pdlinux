@@ -45,6 +45,19 @@ let
       echo "pdlinux-run: no unprivileged user namespaces here, running without the sandbox" >&2
       sandbox=0
     fi
+    # PDLINUX_CONTAINER=1, as the image sets it: the environment passes through, the container's user is the guest's
+    # and its paths are the guest's where the root has nothing there
+    if [ $sandbox = 0 ] && [ -n "''${PDLINUX_CONTAINER:-}" ]; then
+      uid=$(${pkgs.coreutils}/bin/id -u) gid=$(${pkgs.coreutils}/bin/id -g)
+      if [ "$uid" = 0 ]; then user=root home=/var/root; else user=$(${pkgs.coreutils}/bin/id -un 2> /dev/null || echo user) home=''${HOME:-/tmp}; fi
+      [ "$home" != /root ] || home=/var/root
+      cwd=$PWD
+      [ ! -e "$root$cwd" ] || [ "$cwd" = / ] || cwd=/Volumes/Linux$cwd
+      exec ${pkgs.coreutils}/bin/env PATH="''${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" HOME="$home" USER="$user" LOGNAME="$user" \
+        SHELL=/bin/zsh TERM="''${TERM:-xterm-256color}" LANG="''${LANG:-en_US.UTF-8}" TMPDIR="''${TMPDIR:-/tmp}" PWD="$cwd" \
+        PDLINUX_ROOTLESS=1 PDLINUX_GUEST_UID="$uid" PDLINUX_GUEST_GID="$gid" PDLINUX_ROOT="$root" XDG_RUNTIME_DIR="$run" \
+        PDLINUX_STATE="$run/state" ${pdlinux}/bin/pdlinux "$prog" "$@"
+    fi
     if [ $sandbox = 0 ]; then
       # the host's cwd is on the Linux volume for the guest
       exec ${pkgs.coreutils}/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/var/root USER=root LOGNAME=root SHELL=/bin/zsh \
@@ -138,7 +151,7 @@ rec {
       # -s keeps it quiet when docker run --init already put another init there
       Entrypoint = [ "${pkgs.tini}/bin/tini" "-s" "--" "${run}/bin/pdlinux-run" ];
       Cmd = [ "/bin/zsh" "-l" ];
-      Env = [ "HOME=/root" "TERM=xterm-256color" ];
+      Env = [ "HOME=/root" "TERM=xterm-256color" "PDLINUX_CONTAINER=1" ];
       WorkingDir = "/root";
     };
   };
