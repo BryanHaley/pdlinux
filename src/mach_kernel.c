@@ -1,10 +1,12 @@
 // mach_kernel.c - the MIG requests a program sends its own task, thread and host ports, answered in the process
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +34,7 @@ static const struct ndr_record ndr = { 0, 0, 0, 0, 1, 0, 0, 0 };
 #define MACH_MSG_TYPE_PORT_SEND_ONCE 18
 #define MIG_BAD_ID (-303)
 #define KERN_SUCCESS 0
+#define KERN_INVALID_ADDRESS 1
 #define KERN_INVALID_ARGUMENT 4
 #define KERN_FAILURE 5
 #define MACH_MSG_SUCCESS 0
@@ -570,6 +573,17 @@ uint32_t mach_kernel_message(void *buf, uint64_t bits_size, uint64_t remote_loca
 		r->ndr = ndr;
 		r->size = size;
 		return MACH_MSG_SUCCESS;
+	}
+	case 4807: { // mach_vm_copy(task, source, size, dest): a bad address fails instead of faulting
+		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header) + sizeof(struct ndr_record);
+		uint64_t source, size, dest;
+
+		memcpy(&source, b, 8);
+		memcpy(&size, b + 8, 8);
+		memcpy(&dest, b + 16, 8);
+		struct iovec from = { (void *)source, size }, to = { (void *)dest, size };
+		long n = process_vm_writev(getpid(), &from, 1, &to, 1, 0);
+		return reply_simple(buf, &copy, n == (long)size ? KERN_SUCCESS : KERN_INVALID_ADDRESS);
 	}
 	case 4811: { // mach_vm_map(task, &address, size, mask, flags, object, offset, copy, cur, max, inherit)
 		const uint8_t *b = (const uint8_t *)buf + sizeof(struct msg_header);
