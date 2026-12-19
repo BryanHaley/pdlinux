@@ -116,7 +116,7 @@ let
     $bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-uts --die-with-parent \
       --ro-bind /nix/store /nix/store --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --ro-bind-try /sys /sys \
       --tmpfs /tmp --tmpfs /dev/shm --perms 0700 --tmpfs "$xdg" \
-      --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+      --ro-bind-try /etc/resolv.conf /etc/resolv.conf --ro-bind-try /etc/hosts /etc/hosts \
       "''${rootargs[@]}" --bind "$HOME" "$home" "''${extra[@]}" --chdir "$cwd" \
       ${pkgs.coreutils}/bin/env -i PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME="/Users/$login" USER=root LOGNAME=root \
         SHELL=/bin/zsh TERM="''${TERM:-xterm-256color}" LANG=en_US.UTF-8 TMPDIR=/tmp PWD="$guest_cwd" \

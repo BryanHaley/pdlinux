@@ -1157,6 +1157,11 @@ static const char *rooted_base(const char *path, char *buf, size_t size)
 		snprintf(buf, size, "/etc/resolv.conf");
 		return buf;
 	}
+	// and the host's names, as a container's --add-host entries
+	if ((!strcmp(path, "/etc/hosts") || !strcmp(path, "/private/etc/hosts")) && access("/etc/hosts", R_OK) == 0) {
+		snprintf(buf, size, "/etc/hosts");
+		return buf;
+	}
 	if (path_under(path, LINUX_VOLUME)) {
 		const char *rest = path + sizeof(LINUX_VOLUME) - 1;
 		snprintf(buf, size, "%s", *rest ? rest : "/");
