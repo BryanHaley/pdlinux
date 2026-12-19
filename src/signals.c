@@ -141,11 +141,16 @@ struct darwin_mcontext {
 
 // the handler runs with x29 on a two-word record of the interrupted frame, so a frame-pointer walk goes on from the
 // handler into the code that was interrupted, TPIDR_EL0 holds the program's TSD base while it runs
-void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t tp, uint64_t newsp);
+// a handler run off the signal stack has that stack cut to end below this frame first, from the handler's stack, as the
+// kernel refuses the change while on it: the traps of its system calls then land under the delivering frame, not on it
+void pdlinux_call_handler(void *h, long sig, void *info, void *uc, void *fake, uint64_t tp, uint64_t newsp,
+                          const stack_t *cut);
 __asm__(".text\n.globl pdlinux_call_handler\n.type pdlinux_call_handler,%function\npdlinux_call_handler:\n"
         "	stp x29, x30, [sp, #-32]!\n	str x19, [sp, #16]\n	mov x19, sp\n"
         "	mov x9, x0\n	mov x0, x1\n	mov x1, x2\n	mov x2, x3\n	mov x29, x4\n"
         "	cbz x6, 1f\n	mov sp, x6\n"
+        "	cbz x7, 1f\n	mov x10, x0\n	mov x11, x1\n	mov x0, x7\n	mov x1, #0\n	mov x8, #132\n	svc #0\n"
+        "	mov x0, x10\n	mov x1, x11\n"
         "1:	msr tpidr_el0, x5\n	blr x9\n"
         "	mov sp, x19\n	mov x10, sp\n	and x10, x10, #~0x3ffff\n	ldr x10, [x10]\n	msr tpidr_el0, x10\n"
         "	ldr x19, [sp, #16]\n	ldp x29, x30, [sp], #32\n	ret\n"
@@ -362,7 +367,19 @@ static void deliver(int lsig, siginfo_t *si, void *ctx)
 	// the kernel keeps the emulation's handler for these, so SA_RESETHAND is done here
 	if ((actions[dsig].flags & D_SA_RESETHAND) && (lsig == SIGILL || lsig == SIGTRAP))
 		actions[dsig].handler = 0;
-	pdlinux_call_handler((void *)handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp);
+	stack_t host_ss = { 0 }, cut = { 0 };
+	if (newsp && sigaltstack(NULL, &host_ss) == 0 && (host_ss.ss_flags & SS_ONSTACK)) {
+		cut.ss_sp = host_ss.ss_sp;
+		cut.ss_size = (((uint64_t)&cut - 4096) & ~15ull) - (uint64_t)host_ss.ss_sp;
+		if (cut.ss_size < 32768)
+			cut.ss_size = 0;
+	}
+	pdlinux_call_handler((void *)handler, dsig, &info, &duc, newsp ? (void *)(newsp + 16) : fake, pd_darwin_tp, newsp,
+	                     cut.ss_size ? &cut : NULL);
+	if (cut.ss_size) {
+		host_ss.ss_flags = 0;
+		sigaltstack(&host_ss, NULL);
+	}
 #else
 	struct handoff ho = { .selector = &dispatch_selector };
 	stack_t host_ss = { 0 };
