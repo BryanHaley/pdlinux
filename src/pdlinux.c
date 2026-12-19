@@ -102,8 +102,10 @@ static void map_image(const char *path, struct image *img, int slid)
 	if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mach_header_64))
 		die("not a Mach-O file", path);
 	file = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (file == MAP_FAILED)
-		die("cannot read", path);
+	if (file == MAP_FAILED) {
+		fprintf(stderr, "pdlinux: cannot read: %s: %s\n", path, strerror(errno));
+		exit(127);
+	}
 
 	// a universal file holds one Mach-O per architecture, big-endian table in front: take the x86_64 one
 	uint8_t *whole = file;

@@ -759,6 +759,9 @@ static void make_parents(char *path)
 
 
 // the host's filesystem is a volume of its own: /Volumes/Linux/<p> is the host's /<p>
+// Darwin's largest stack, 64 MB less a page, as getrlimit reports it on macOS
+#define DARWIN_MAXSSIZ 67104768ull
+
 #define LINUX_VOLUME "/Volumes/Linux"
 
 static int path_under(const char *p, const char *dir)
@@ -2901,9 +2904,12 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return -EINVAL;
 		long r = raw(SYS_getrlimit, map[res], a[1], 0, 0, 0, 0);
 		if (r == 0) // Darwin's infinity is the largest signed value, Linux's is all ones
-			for (int k = 0; k < 2; k++)
+			for (int k = 0; k < 2; k++) {
+				if (res == 3 && ((uint64_t *)a[1])[k] > DARWIN_MAXSSIZ)
+					((uint64_t *)a[1])[k] = DARWIN_MAXSSIZ;
 				if (((uint64_t *)a[1])[k] == ~0ull)
 					((uint64_t *)a[1])[k] = 0x7fffffffffffffffull;
+			}
 		return r;
 	}
 	case 195: { // setrlimit: the same numbering; Darwin's infinity is the largest signed value
@@ -2914,9 +2920,14 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			return -EINVAL;
 		uint64_t lim[2];
 		memcpy(lim, (void *)a[1], sizeof(lim));
-		for (int k = 0; k < 2; k++)
+		for (int k = 0; k < 2; k++) {
+			// an unlimited stack would switch Linux to its legacy mmap layout for the programs this one starts,
+			// where pdlinux can't map them; Darwin's stack never goes past MAXSSIZ anyway
+			if (res == 3 && lim[k] > DARWIN_MAXSSIZ)
+				lim[k] = DARWIN_MAXSSIZ;
 			if (lim[k] == 0x7fffffffffffffffull)
 				lim[k] = ~0ull;
+		}
 		long r = raw(SYS_setrlimit, map[res], (long)lim, 0, 0, 0, 0);
 		return r == -EPERM || r == -EINVAL ? 0 : r; // raising past the host's hard limit: kept as it is
 	}
