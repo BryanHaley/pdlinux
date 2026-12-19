@@ -296,8 +296,12 @@ static long pid_in(long pid)
 
 // select: kqueue descriptors are readable when their kqueue has events, which the host cannot see, so a select
 // that watches one runs in short slices, checking the kqueues between them
-static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, const struct timespec *timeout)
+static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, const struct timespec *timeout,
+			  const uint32_t *sigmask)
 {
+	uint64_t lmask = sigmask ? darwin_mask_to_linux(*sigmask) : 0;
+	struct { const uint64_t *set; size_t len; } sm = { &lmask, 8 };
+	long smp = sigmask ? (long)&sm : 0;
 	uint64_t r0[16] = { 0 }, w0[16] = { 0 }, e0[16] = { 0 };
 	int words = (nfds + 63) / 64, kqs = 0;
 
@@ -313,7 +317,7 @@ static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, co
 		if ((r0[fd / 64] >> (fd % 64) & 1) && darwin_kqueue_ready(fd) >= 0)
 			kqs = 1;
 	if (!kqs)
-		return raw(SYS_pselect6, nfds, (long)rd, (long)wr, (long)ex, (long)timeout, 0);
+		return raw(SYS_pselect6, nfds, (long)rd, (long)wr, (long)ex, (long)timeout, smp);
 	struct timespec start;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	for (;;) {
@@ -333,7 +337,7 @@ static long darwin_select(int nfds, uint64_t *rd, uint64_t *wr, uint64_t *ex, co
 			if (darwin_kqueue_ready(fd) >= 0)
 				rr[fd / 64] &= ~(1ull << (fd % 64));
 		struct timespec slice = { 0, n ? 0 : 10000000 };
-		long m = raw(SYS_pselect6, nfds, (long)rr, (long)ww, (long)ee, (long)&slice, 0);
+		long m = raw(SYS_pselect6, nfds, (long)rr, (long)ww, (long)ee, (long)&slice, smp);
 		if (m < 0 && m != -EINTR)
 			return m;
 		if (m > 0 || n > 0) {
@@ -2990,11 +2994,12 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 			ts.tv_nsec = (long)*(int32_t *)(a[4] + 8) * 1000;
 			tp = &ts;
 		}
-		return darwin_select((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], tp);
+		return darwin_select((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], tp, NULL);
 	}
 	case 230: case 417: return darwin_poll((struct pollfd *)a[0], (unsigned long)a[1], (int)a[2]); // poll
 	case 286: case 394: // pselect(nfds, read, write, except, timespec, sigmask)
-		return darwin_select((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], (const struct timespec *)a[4]);
+		return darwin_select((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], (const struct timespec *)a[4],
+				     (const uint32_t *)a[5]);
 	case 89: { // getdtablesize
 		struct rlimit rl;
 		return getrlimit(RLIMIT_NOFILE, &rl) == 0 ? (long)(rl.rlim_cur > 0x7fffffff ? 0x7fffffff : rl.rlim_cur) : -errno;

@@ -516,6 +516,11 @@ long darwin_sigprocmask(int how, const uint32_t *set, uint32_t *oset)
 	return 0;
 }
 
+uint64_t darwin_mask_to_linux(uint32_t mask)
+{
+	return mask_to_linux(mask);
+}
+
 long darwin_sigsuspend(uint32_t mask)
 {
 	uint64_t m = mask_to_linux(mask);
