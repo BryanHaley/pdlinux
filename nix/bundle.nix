@@ -53,6 +53,19 @@ let
       [ "$home" != /root ] || home=/var/root
       cwd=$PWD
       [ ! -e "$root$cwd" ] || [ "$cwd" = / ] || cwd=/Volumes/Linux$cwd
+      # every name lookup goes through mDNSResponder, so one runs for the whole container
+      pidf=$run/mdnsd.pid
+      if [ -e "$root/usr/sbin/mdnsd" ] && [ "$prog" != "$root/usr/sbin/mdnsd" ] &&
+         ! { [ -f "$pidf" ] && kill -0 "$(${pkgs.coreutils}/bin/cat "$pidf")" 2> /dev/null; }; then
+        ${pkgs.coreutils}/bin/env PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" USER="$user" PDLINUX_ROOTLESS=1 \
+          PDLINUX_GUEST_UID="$uid" PDLINUX_GUEST_GID="$gid" PDLINUX_ROOT="$root" XDG_RUNTIME_DIR="$run" \
+          PDLINUX_STATE="$run/state" ${pdlinux}/bin/pdlinux "$root/usr/sbin/mdnsd" -debug > /dev/null 2>&1 < /dev/null &
+        echo $! > "$pidf"
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          [ ! -S "$run/state/var/run/mDNSResponder" ] || break
+          ${pkgs.coreutils}/bin/sleep 0.2
+        done
+      fi
       exec ${pkgs.coreutils}/bin/env PATH="''${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}" HOME="$home" USER="$user" LOGNAME="$user" \
         SHELL=/bin/zsh TERM="''${TERM:-xterm-256color}" LANG="''${LANG:-en_US.UTF-8}" TMPDIR="''${TMPDIR:-/tmp}" PWD="$cwd" \
         PDLINUX_ROOTLESS=1 PDLINUX_GUEST_UID="$uid" PDLINUX_GUEST_GID="$gid" PDLINUX_ROOT="$root" XDG_RUNTIME_DIR="$run" \
