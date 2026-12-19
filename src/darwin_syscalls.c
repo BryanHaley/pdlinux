@@ -3127,7 +3127,7 @@ static long unix_call(long number, long *a, ucontext_t *uc)
 	case 483: return -EPERM; // csrctl: no System Integrity Protection configuration to read
 	case 347: return darwin_getfsstat((char *)a[0], a[1]);
 	case 426: return darwin_getfsstat((char *)a[0], a[1]);
-	case 202: return darwin_sysctl((const int *)a[0], (unsigned)a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
+	case 202: return darwin_sysctl((const int *)a[0], (unsigned)a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4], (size_t)a[5]);
 	case 274: return darwin_sysctlbyname((const char *)a[0], a[1], (void *)a[2], (size_t *)a[3], (const void *)a[4]);
 	case 41: {
 		long r = raw(SYS_dup, a[0], 0, 0, 0, 0, 0);

@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp);
+long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp, size_t newlen);
 long darwin_sysctlbyname(const char *name, size_t namelen, void *oldp, size_t *oldlenp, const void *newp);
 long darwin_getdirentries64(int fd, char *buf, size_t size, int64_t *basep);
 long darwin_statfs64(const char *path, int fd, void *out);

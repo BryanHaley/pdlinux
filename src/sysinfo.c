@@ -119,8 +119,47 @@ static int lookup(const char *name, struct value *v)
 	         !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.activecpu") || !strcmp(name, "hw.logicalcpu_max") ||
 	         !strcmp(name, "hw.physicalcpu_max"))
 		*v = (struct value){ I32, NULL, cpus };
-	else if (!strcmp(name, "hw.nperflevels"))
+	else if (!strcmp(name, "hw.nperflevels") || !strcmp(name, "hw.packages") || !strcmp(name, "hw.optional.floatingpoint"))
 		*v = (struct value){ I32, NULL, 1 };
+	else if (!strcmp(name, "hw.perflevel0.physicalcpu") || !strcmp(name, "hw.perflevel0.logicalcpu") ||
+	         !strcmp(name, "hw.perflevel0.physicalcpu_max") || !strcmp(name, "hw.perflevel0.logicalcpu_max"))
+		*v = (struct value){ I32, NULL, cpus };
+	else if (!strcmp(name, "hw.byteorder"))
+		*v = (struct value){ I32, NULL, 1234 };
+	else if (!strcmp(name, "kern.maxproc") || !strcmp(name, "kern.maxprocperuid"))
+		*v = (struct value){ I32, NULL, 8000 };
+	else if (!strcmp(name, "kern.maxfiles") || !strcmp(name, "kern.maxfilesperproc"))
+		*v = (struct value){ I32, NULL, 245760 };
+#ifdef PD_ARM64
+	else if (!strcmp(name, "hw.optional.arm64") || !strcmp(name, "hw.optional.neon") || !strcmp(name, "hw.optional.AdvSIMD") ||
+	         !strcmp(name, "hw.optional.armv8_crc32") || !strcmp(name, "hw.optional.arm.FEAT_FP16"))
+		*v = (struct value){ I32, NULL, 1 };
+	else if (!strcmp(name, "hw.cputype"))
+		*v = (struct value){ I32, NULL, 0x0100000c };
+	else if (!strcmp(name, "hw.cpusubtype"))
+		*v = (struct value){ I32, NULL, 2 };
+	else if (!strcmp(name, "hw.cachelinesize"))
+		*v = (struct value){ I64, NULL, 128 };
+	else if (!strcmp(name, "hw.l1icachesize"))
+		*v = (struct value){ I64, NULL, 131072 };
+	else if (!strcmp(name, "hw.l1dcachesize"))
+		*v = (struct value){ I64, NULL, 65536 };
+	else if (!strcmp(name, "hw.l2cachesize"))
+		*v = (struct value){ I64, NULL, 4194304 };
+#else
+	else if (!strcmp(name, "hw.optional.x86_64") || !strcmp(name, "hw.optional.sse4_2"))
+		*v = (struct value){ I32, NULL, 1 };
+	else if (!strcmp(name, "hw.cputype"))
+		*v = (struct value){ I32, NULL, 0x01000007 };
+	else if (!strcmp(name, "hw.cpusubtype"))
+		*v = (struct value){ I32, NULL, 8 };
+	else if (!strcmp(name, "hw.cachelinesize"))
+		*v = (struct value){ I64, NULL, 64 };
+	else if (!strcmp(name, "hw.l1icachesize") || !strcmp(name, "hw.l1dcachesize"))
+		*v = (struct value){ I64, NULL, 32768 };
+	else if (!strcmp(name, "hw.l2cachesize"))
+		*v = (struct value){ I64, NULL, 262144 };
+#endif
 	else if (!strcmp(name, "kern.secure_kernel") || !strcmp(name, "sysctl.proc_translated") ||
 	         !strcmp(name, "security.mac.lockdown_mode_state") || !strcmp(name, "kern.tcsm_available") ||
 	         !strcmp(name, "kern.hv_vmm_present"))
@@ -415,7 +454,44 @@ static int iflist_reader(void)
 static long kern_proc(const int *mib, unsigned count, void *oldp, size_t *oldlenp);
 static long kern_procargs2(int dpid, void *oldp, size_t *oldlenp);
 
-long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp)
+// numbers for the names with none of their own, {0, AUTO_OID + i}, handed out in the order they are asked for
+#define AUTO_OID 0x7100
+static char auto_names[64][64];
+static int auto_count;
+
+static int auto_oid(const char *name)
+{
+	struct value v;
+
+	for (int i = 0; i < auto_count; i++)
+		if (!strcmp(auto_names[i], name))
+			return AUTO_OID + i;
+	if (lookup(name, &v) != 0 || auto_count == 64 || strlen(name) >= sizeof(auto_names[0]))
+		return -1;
+	snprintf(auto_names[auto_count], sizeof(auto_names[0]), "%s", name);
+	return AUTO_OID + auto_count++;
+}
+
+// the answer to {0, 4}: a read-only flag and type, then the format string
+static long oid_format(const struct value *v, void *oldp, size_t *oldlenp)
+{
+	char buf[8];
+	uint32_t kind = 0x80000000u | (v->kind == STR ? 3 : v->kind == I32 ? 2 : 4);
+
+	memcpy(buf, &kind, 4);
+	memcpy(buf + 4, v->kind == STR ? "A" : v->kind == I32 ? "I" : "Q", 2);
+	if (oldp == NULL) {
+		*oldlenp = 6;
+		return 0;
+	}
+	if (*oldlenp < 6)
+		return -ENOMEM;
+	memcpy(oldp, buf, 6);
+	*oldlenp = 6;
+	return 0;
+}
+
+long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, const void *newp, size_t newlen)
 {
 	static const struct { int a, b; const char *name; } table[] = {
 		{ CTL_KERN, KERN_OSTYPE, "kern.ostype" }, { CTL_KERN, KERN_OSRELEASE, "kern.osrelease" },
@@ -432,15 +508,45 @@ long darwin_sysctl(const int *mib, unsigned count, void *oldp, size_t *oldlenp, 
 		return -ENOENT;
 	if (count == 6 && mib[0] == 4 && mib[1] == 17 && mib[4] == 3 && newp == NULL && oldlenp)
 		return net_iflist(oldp, oldlenp);
-	// sysctl's own name lookup, {0, 3}: only the names that are no fixed number, sysctl.proc_cputype for one
+	// sysctl's own name lookup, {0, 3}: a name with a fixed number gets it, any other known name one handed out here
 	if (count == 2 && mib[0] == 0 && mib[1] == 3 && newp && oldlenp) {
-		if (strncmp(newp, "sysctl.proc_cputype", 20) != 0)
-			return -ENOENT;
+		char name[128];
+		int oid[2] = { 0, PROC_CPUTYPE_OID };
+
+		snprintf(name, sizeof(name), "%.*s", (int)(newlen < sizeof(name) ? newlen : sizeof(name) - 1), (const char *)newp);
+		if (strcmp(name, "sysctl.proc_cputype") != 0) {
+			size_t i;
+			for (i = 0; i < sizeof(table) / sizeof(table[0]) && strcmp(table[i].name, name); i++)
+				;
+			if (i < sizeof(table) / sizeof(table[0]))
+				oid[0] = table[i].a, oid[1] = table[i].b;
+			else if ((oid[1] = auto_oid(name)) < 0)
+				return -ENOENT;
+		}
 		if (*oldlenp < 2 * sizeof(int))
 			return -ENOMEM;
-		((int *)oldp)[0] = 0, ((int *)oldp)[1] = PROC_CPUTYPE_OID;
+		memcpy(oldp, oid, sizeof(oid));
 		*oldlenp = 2 * sizeof(int);
 		return 0;
+	}
+	// {0, 1, oid...} is the name of an oid and {0, 4, oid...} its type and format
+	if (count == 4 && mib[0] == 0 && (mib[1] == 1 || mib[1] == 4) && newp == NULL && oldlenp) {
+		const char *name = NULL;
+		for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+			if (table[i].a == mib[2] && table[i].b == mib[3])
+				name = table[i].name;
+		if (mib[2] == 0 && mib[3] >= AUTO_OID && mib[3] < AUTO_OID + auto_count)
+			name = auto_names[mib[3] - AUTO_OID];
+		if (!name || lookup(name, &v) != 0)
+			return -ENOENT;
+		if (mib[1] == 1)
+			return copy_out(&(struct value){ STR, name, 0 }, oldp, oldlenp);
+		return oid_format(&v, oldp, oldlenp);
+	}
+	if (count == 2 && mib[0] == 0 && mib[1] >= AUTO_OID && mib[1] < AUTO_OID + auto_count && newp == NULL) {
+		if (lookup(auto_names[mib[1] - AUTO_OID], &v) != 0)
+			return -ENOENT;
+		return copy_out(&v, oldp, oldlenp);
 	}
 	if (count == 3 && mib[0] == 0 && mib[1] == PROC_CPUTYPE_OID && newp == NULL && oldlenp)
 		return foreign_proc_cputype(mib[2], oldp, oldlenp);
